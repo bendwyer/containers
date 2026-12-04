@@ -2,7 +2,7 @@
 # PySide6) and sits on Debian 11. Its Linux AppImage is the build upstream
 # packages and tests each release, with Python and every dependency bundled,
 # so this image unpacks that instead of rebuilding it.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS fetch
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS fetch
 ARG VERSION
 RUN apk add --no-cache curl
 RUN curl -fsSL --retry 3 -o /tmp/kcc.AppImage \
@@ -13,7 +13,7 @@ RUN curl -fsSL --retry 3 -o /tmp/kcc.AppImage \
 # The AppImage ships no bytecode, and uid 1000 cannot write it at run time.
 RUN /opt/kcc/bin/python3 -m compileall -q /opt/kcc/lib
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # kcc shells out to 7z for archive inputs; the AppImage does not bundle it.
 RUN apk add --no-cache 7zip
 COPY --from=fetch /opt/kcc /opt/kcc
