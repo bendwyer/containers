@@ -19,7 +19,7 @@ RUN chmod +x /usr/local/bin/build-guest-rootfs.sh && build-guest-rootfs.sh /root
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS fex
 ARG TARGETARCH
 # renovate: datasource=github-releases depName=FEX-Emu/FEX extractVersion=^FEX-(?<version>.+)$
-ARG FEX_VERSION=2611.1
+ARG FEX_VERSION=2612
 # The FEX baselines to build and support, space-separated, from armv8.0, armv8.2
 # and armv8.4. Each is a full FEX build.
 ARG FEX_ARCHES=armv8.2
