@@ -155,6 +155,9 @@ if [[ $(uname -m) == "aarch64" ]]; then
   fex=$(FEX_ROOTFS="${rootfs}" /usr/local/bin/select-fex.sh)
   echo "==> running under $(basename "${fex}") FEX"
   export FEX_ROOTFS="${rootfs}"
+  # Multiblock decodes past calls into Mono JIT code that is still being
+  # written, and the stale translation later jumps into non-code.
+  export FEX_MULTIBLOCK="${FEX_MULTIBLOCK:-0}"
   # Paths here are resolved by the guest loader, so they are rootfs-relative.
   export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu/pulseaudio:${LD_LIBRARY_PATH:-}"
   runner=("${fex}/bin/FEX")
@@ -176,14 +179,75 @@ for arg in "${args[@]}"; do
 done
 echo "==> starting: valheim_server.x86_64 ${redacted[*]}"
 
-"${runner[@]}" ./valheim_server.x86_64 "${args[@]}" &
+# Only the crossplay backend logs a line that proves the server is joinable.
+start_timeout=${VALHEIM_START_TIMEOUT:-600}
+[[ ${VALHEIM_CROSSPLAY:-true} == "true" ]] || start_timeout=0
+
+work=$(mktemp -d)
+mkfifo "${work}/output"
+
+"${runner[@]}" ./valheim_server.x86_64 "${args[@]}" >"${work}/output" 2>&1 &
 server=$!
+
+# A crash does not always end the process: Unity's crash handler can fault
+# inside itself and spin, and a world load that throws never registers. Either
+# leaves the container running with no server, so both kill it instead.
+watch_output() {
+  local line status left
+  local deadline=$((SECONDS + start_timeout)) ready=0 crashed=0
+  while true; do
+    if ((ready == 0 && start_timeout > 0)); then
+      left=$((deadline - SECONDS))
+      if ((left < 1)); then
+        left=1
+      fi
+      IFS= read -r -t "${left}" line && status=0 || status=$?
+      if ((status > 128)); then
+        printf '%s' "${line}"
+        ready=1
+        if [[ ! -e "${work}/stopping" ]]; then
+          echo "==> not registered after ${start_timeout}s, killing the server"
+          kill -KILL "${server}" 2>/dev/null || true
+        fi
+        continue
+      fi
+    else
+      IFS= read -r line && status=0 || status=$?
+    fi
+    if ((status != 0)); then
+      if [[ -n ${line} ]]; then
+        printf '%s\n' "${line}"
+      fi
+      return 0
+    fi
+
+    printf '%s\n' "${line}"
+    case ${line} in
+      *"Caught fatal signal"*)
+        if ((crashed == 0)); then
+          crashed=1
+          # The handler prints the stack after this line, so let it finish.
+          echo "==> server crashed, killing it in 10s"
+          (sleep 10 && kill -KILL "${server}" 2>/dev/null) &
+        fi
+        ;;
+      *"registered with join code"*)
+        ready=1
+        ;;
+    esac
+  done
+}
+# The watcher is never killed: once nothing reads the FIFO, the server's next
+# write would take SIGPIPE, mid-save if it was stopping.
+watch_output <"${work}/output" &
+watcher=$!
 
 # Valheim saves the world on SIGINT and Iron Gate's manual is explicit that the
 # server must be stopped that way. Kubernetes sends SIGTERM, so it is
 # translated here; give terminationGracePeriodSeconds room for the save.
 shutdown() {
   echo "==> stopping server"
+  touch "${work}/stopping"
   kill -INT "${server}" 2>/dev/null || true
 }
 trap shutdown TERM INT
@@ -205,5 +269,8 @@ while kill -0 "${server}" 2>/dev/null; do
     break
   fi
 done
+
+# Let the watcher pass on whatever the server wrote last.
+wait "${watcher}" 2>/dev/null || true
 
 exit "${status}"
