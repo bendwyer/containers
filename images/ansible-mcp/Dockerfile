@@ -11,7 +11,7 @@ RUN curl -fsSL --retry 3 -o /tmp/ansible.vsix \
 
 # The Node line is part of the image name, so Renovate refreshes the digest but
 # never moves the line; follow the current Node LTS line by hand.
-FROM gcr.io/distroless/nodejs26-debian13@sha256:8a1239acd648b2617d9efeef678e01ab92374afb0996f80458d2ed9175d2dedf
+FROM gcr.io/distroless/nodejs26-debian13@sha256:f85ef9442fcc1358b379e2dd37e1514e08f02cf3df92bb3f87be946c05507b0b
 COPY --from=fetch /app /app
 COPY check-initialize.js /tmp/check-initialize.js
 WORKDIR /app
