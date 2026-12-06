@@ -128,6 +128,8 @@ runner. `FEX_VARIANT` forces a choice at runtime.
 | `VALHEIM_VALIDATE` | `false` | Checksum every file on update. |
 | `VALHEIM_DOWNLOAD_ATTEMPTS` | `6` | Tries before giving up on Steam. |
 | `VALHEIM_DOWNLOAD_DELAY` | `10` | Seconds before the first retry; doubles to a 120s ceiling. |
+| `VALHEIM_START_TIMEOUT` | `600` | Seconds a crossplay start has to register before the server is killed. `0` disables it. |
+| `FEX_MULTIBLOCK` | `0` | FEX defaults it on; see Known limits. Other `FEX_*` options pass through to FEX. |
 
 ### Crossplay is a backend, not an addition
 
@@ -162,9 +164,39 @@ path when it is absent, which is how `/data` reaches the real volume. The
 fallback uses `openat2` with `RESOLVE_IN_ROOT`, so a seccomp profile that
 blocks `openat2` will break it.
 
+**A server that crashes or never comes up ends the container.** Neither ends
+the process on its own. After `Caught fatal signal`, Unity's crash handler can
+fault inside itself and spin forever, ignoring `SIGTERM`, and a world load that
+throws leaves the server running but never registered. Without probes either
+one holds the pod `Running` with nothing behind it. The entrypoint watches the
+output: a fatal signal kills the server ten seconds later, once the handler has
+printed its stack, and a crossplay start that has not logged `registered with
+join code` within `VALHEIM_START_TIMEOUT` is killed too. The container then
+exits non-zero and the restart policy takes over. Neither fires during a
+shutdown save. The server's output passes through a FIFO, and the reader is
+never stopped, because a server writing to a FIFO nobody reads dies of
+`SIGPIPE`.
+
 ## Known limits
 
 Emulation is the only way this runs on arm64 and it has not been validated at
 load. FEX's correctness for multithreaded guests depends on TSO emulation,
 which is on by default and is the slower, safer setting; leaving it alone is
 deliberate for something that owns save files.
+
+**FEX's multiblock is off.** With it on, FEX decodes past every `call` and
+caches what follows as code. Behind a Mono call that is often the next method,
+still being written by another JIT thread, and the stale translation is never
+invalidated, so the server later jumps into non-executable memory (`SIGSEGV
+code:2` at a low address, with FEX logging `NoExec instruction in entry block`).
+FEX's `MonoHacks` skips exactly this, but only FEX's Windows builds ever turn it
+on. Measured on FEX 2611.1: a quarter of starts hit it with multiblock on, none
+of sixty with it off, for a startup about 7% slower.
+
+**Some starts still crash under emulation.** About a quarter of starts die
+within milliseconds of a Boehm stop-the-world collection, with a null or
+float-valued pointer, a smashed stack canary, or a world-generation
+`NullReferenceException`; PlayFab's `BumblelionThreadInfo` abort is a knock-on
+of the last. The cause is not established, and FEX's remaining TSO and SMC
+options do not change it. The watchdog above turns each into a restart. Tracked
+in #165.
