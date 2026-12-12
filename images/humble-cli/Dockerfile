@@ -1,4 +1,4 @@
-FROM golang:1.27-alpine3.24@sha256:f1ef89abc78421e7cf93adc301a92692c46fa5e082b4fdc5b6ca3088661ead33 AS build
+FROM golang:1.27-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS build
 ARG VERSION
 RUN apk add --no-cache curl tar && \
   repo_owner="smbl64" \
