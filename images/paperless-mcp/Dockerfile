@@ -29,7 +29,7 @@ RUN dotnet publish PaperlessMCP/PaperlessMCP.csproj \
 # Microsoft's chiseled base is the distroless equivalent for .NET: no shell, no
 # package manager, non-root by default. distroless/static cannot be used because
 # a framework-dependent build needs the runtime present.
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled@sha256:2721816bf06e13da5a162a9e3ee759ae475697f75730e25cca647976034896e0
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled@sha256:b0d2fb5222beaf8dd6501192a8cafbef42a04fcfcc72602ecd4c4e756aacc2fb
 
 WORKDIR /app
 COPY --from=build /app/publish .
