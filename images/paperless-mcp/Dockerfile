@@ -9,22 +9,35 @@ ARG OWNER
 ARG REPO
 ARG VERSION
 
-RUN apk add --no-cache curl tar && \
+RUN apk add --no-cache curl patch tar && \
   mkdir -p /src && \
   curl -sSL "https://github.com/${OWNER}/${REPO}/archive/refs/tags/v${VERSION}.tar.gz" \
     | tar xzf - --strip-components=1 -C /src && \
   printf '%s' "${VERSION}" > /src/.version
 
+# Adds paperless_documents_view_page. Drop the patch once upstream has it.
+COPY patches /patches
+RUN patch -d /src -p1 < /patches/view-page.patch
+
 FROM mcr.microsoft.com/dotnet/sdk:10.0@sha256:20ea3ff66cb468380b277c332b64cf816a385e44179a11f43fbd9385de4b0f60 AS build
+
+# renovate: datasource=nuget depName=PDFtoImage
+ARG PDFTOIMAGE_VERSION=6.1.0
 
 WORKDIR /src
 COPY --from=fetch /src .
 
+# The patch pins a version Renovate cannot see, so the tracked one replaces it.
+RUN dotnet add PaperlessMCP package PDFtoImage --version "${PDFTOIMAGE_VERSION}"
+
+# An upstream release can change what the patch relies on without conflicting.
+RUN dotnet test PaperlessMCP.Tests --filter FullyQualifiedName~DocumentPageTools
+
 # Directory.Build.props reads the version from /p:Version and otherwise stamps
-# the assembly 0.0.0-local. Framework-dependent publish, so the output is
-# portable IL and needs no per-architecture handling.
+# the assembly 0.0.0-local. PDF rendering brings native libraries, so publish only
+# those for the platform being built.
 RUN dotnet publish PaperlessMCP/PaperlessMCP.csproj \
-  -c Release -o /app/publish "/p:Version=$(cat .version)"
+  -c Release --use-current-runtime --self-contained false -o /app/publish "/p:Version=$(cat .version)"
 
 # Microsoft's chiseled base is the distroless equivalent for .NET: no shell, no
 # package manager, non-root by default. distroless/static cannot be used because
