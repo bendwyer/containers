@@ -1,0 +1,634 @@
+diff --git a/PaperlessMCP.Tests/Tools/DocumentPageToolsTests.cs b/PaperlessMCP.Tests/Tools/DocumentPageToolsTests.cs
+new file mode 100644
+index 0000000..e51b2ff
+--- /dev/null
++++ b/PaperlessMCP.Tests/Tools/DocumentPageToolsTests.cs
+@@ -0,0 +1,276 @@
++using System.Net;
++using System.Net.Http.Headers;
++using System.Text;
++using System.Text.Json;
++using FluentAssertions;
++using ModelContextProtocol.Protocol;
++using PaperlessMCP.Tests.Fixtures;
++using PaperlessMCP.Tools;
++using PaperlessMCP.Utils;
++using RichardSzalay.MockHttp;
++using SkiaSharp;
++using Xunit;
++
++namespace PaperlessMCP.Tests.Tools;
++
++public class DocumentPageToolsTests : IDisposable
++{
++    private const string DownloadUrl = "https://paperless.example.com/api/documents/7/download/";
++    private readonly MockHttpClientFactory _factory = new();
++
++    public void Dispose() => _factory.Dispose();
++
++    [Fact]
++    public async Task ViewPage_ReturnsTheRequestedPage()
++    {
++        Serve(Pdf(SKColors.Red, SKColors.Blue));
++
++        var result = await DocumentPageTools.ViewPage(_factory.Client, 7, page: 2);
++
++        var info = Json(result).GetProperty("result");
++        info.GetProperty("page_count").GetInt32().Should().Be(2);
++        info.GetProperty("source").GetString().Should().Be("original");
++        using var image = Image(result);
++        Math.Max(image.Width, image.Height).Should().Be(PageRenderer.MaxOutputEdge);
++        ShouldBe(image, 0.5, 0.25, SKColors.Blue);
++    }
++
++    [Theory]
++    [InlineData(0)]
++    [InlineData(3)]
++    public async Task ViewPage_RejectsAPageThatDoesNotExist(int page)
++    {
++        Serve(Pdf(SKColors.Red, SKColors.Blue));
++
++        var result = await DocumentPageTools.ViewPage(_factory.Client, 7, page: page);
++
++        ShouldFail(result, "has 2 page(s)");
++    }
++
++    // Each page is its colour in the top half and green in the bottom half, so the split shows
++    // both that the right part was cut out and that it was not stretched.
++    [Fact]
++    public async Task ViewPage_EnlargesTheRequestedRegionWithoutDistortion()
++    {
++        Serve(Pdf(SKColors.Red));
++
++        var result = await DocumentPageTools.ViewPage(_factory.Client, 7, left: 0, top: 40, right: 100, bottom: 60);
++
++        using var image = Image(result);
++        ShouldBe(image, 0.5, 0.25, SKColors.Red);
++        ShouldBe(image, 0.5, 0.75, SKColors.Green);
++        ((double)image.Width / image.Height).Should().BeApproximately(595.0 / (842 * 0.2), 0.02);
++    }
++
++    [Theory]
++    [InlineData(-1, 0, 100, 100)]
++    [InlineData(0, 0, 101, 100)]
++    [InlineData(50, 0, 50, 100)]
++    [InlineData(0, 80, 100, 20)]
++    [InlineData(double.NaN, 0, 100, 100)]
++    public async Task ViewPage_RejectsAnInvalidRegion(double left, double top, double right, double bottom)
++    {
++        var result = await DocumentPageTools.ViewPage(_factory.Client, 7, 1, left, top, right, bottom);
++
++        ShouldFail(result, "percentages");
++    }
++
++    [Fact]
++    public async Task ViewPage_DrawsFormFieldsThatHaveNoAppearance()
++    {
++        Serve(FormPdf());
++
++        var result = await DocumentPageTools.ViewPage(_factory.Client, 7);
++
++        using var image = Image(result);
++        DarkPixels(image).Should().BeGreaterThan(100, "the filled-in field value must be visible");
++    }
++
++    [Fact]
++    public async Task ViewPage_ShowsAnImageUpload()
++    {
++        using var bitmap = new SKBitmap(300, 200);
++        bitmap.Erase(SKColors.Blue);
++        Serve(bitmap.Encode(SKEncodedImageFormat.Png, 100).ToArray(), "image/png");
++
++        var result = await DocumentPageTools.ViewPage(_factory.Client, 7);
++
++        using var image = Image(result);
++        (image.Width, image.Height).Should().Be((300, 200));
++        ShouldBe(image, 0.5, 0.5, SKColors.Blue);
++    }
++
++    // Stored 300x200, red on the left and blue on the right.
++    [Theory]
++    [InlineData(1, 300, 200, 0.1, 0.5)]
++    [InlineData(2, 300, 200, 0.9, 0.5)]
++    [InlineData(3, 300, 200, 0.9, 0.5)]
++    [InlineData(4, 300, 200, 0.1, 0.5)]
++    [InlineData(5, 200, 300, 0.5, 0.1)]
++    [InlineData(6, 200, 300, 0.5, 0.1)]
++    [InlineData(7, 200, 300, 0.5, 0.9)]
++    [InlineData(8, 200, 300, 0.5, 0.9)]
++    public async Task ViewPage_TurnsPhotosUpright(byte orientation, int width, int height, double redX, double redY)
++    {
++        Serve(JpegWithOrientation(orientation), "image/jpeg");
++
++        var result = await DocumentPageTools.ViewPage(_factory.Client, 7);
++
++        using var image = Image(result);
++        (image.Width, image.Height).Should().Be((width, height));
++        ShouldBe(image, redX, redY, SKColors.Red);
++        ShouldBe(image, 1 - redX, 1 - redY, SKColors.Blue);
++    }
++
++    [Fact]
++    public async Task ViewPage_PointsToTheArchivedPdfForUnsupportedFiles()
++    {
++        Serve("not a page"u8.ToArray(), "application/msword");
++
++        var result = await DocumentPageTools.ViewPage(_factory.Client, 7);
++
++        ShouldFail(result, "original=false");
++    }
++
++    [Fact]
++    public async Task ViewPage_CanShowTheArchivedPdf()
++    {
++        _factory.MockHandler.When(HttpMethod.Get, DownloadUrl)
++            .With(request => request.RequestUri!.Query.Length == 0)
++            .Respond("application/pdf", new MemoryStream(Pdf(SKColors.Red)));
++
++        var result = await DocumentPageTools.ViewPage(_factory.Client, 7, original: false);
++
++        Json(result).GetProperty("result").GetProperty("source").GetString().Should().Be("archived");
++    }
++
++    [Fact]
++    public async Task ViewPage_RejectsAnOversizedFileWithoutReadingIt()
++    {
++        _factory.MockHandler.When(HttpMethod.Get, DownloadUrl).Respond(_ =>
++        {
++            var content = new StreamContent(new UnreadableStream());
++            content.Headers.ContentLength = DocumentPageTools.MaxSourceBytes + 1L;
++            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
++        });
++
++        var result = await DocumentPageTools.ViewPage(_factory.Client, 7);
++
++        ShouldFail(result, "larger than 64 MB");
++    }
++
++    [Fact]
++    public async Task ViewPage_ReportsADamagedPdfAndAMissingDocument()
++    {
++        Serve("%PDF-1.7 broken"u8.ToArray());
++        ShouldFail(await DocumentPageTools.ViewPage(_factory.Client, 7), "Failed to render");
++
++        _factory.SetupGetWithStatus("api/documents/8/download/", HttpStatusCode.NotFound);
++        ShouldFail(await DocumentPageTools.ViewPage(_factory.Client, 8), "Failed to download");
++    }
++
++    private void Serve(byte[] file, string mimeType = "application/pdf") =>
++        _factory.MockHandler.When(HttpMethod.Get, DownloadUrl)
++            .WithQueryString("original", "true")
++            .Respond(mimeType, new MemoryStream(file));
++
++    private static byte[] Pdf(params SKColor[] pages)
++    {
++        using var stream = new MemoryStream();
++        using (var document = SKDocument.CreatePdf(stream))
++        {
++            foreach (var color in pages)
++            {
++                var canvas = document.BeginPage(595, 842);
++                using var paint = new SKPaint { Color = color };
++                canvas.DrawRect(0, 0, 595, 421, paint);
++                paint.Color = SKColors.Green;
++                canvas.DrawRect(0, 421, 595, 421, paint);
++                document.EndPage();
++            }
++
++            document.Close();
++        }
++
++        return stream.ToArray();
++    }
++
++    // A text field with a value but no stored appearance is drawn only by the form filler.
++    private static byte[] FormPdf()
++    {
++        string[] objects =
++        [
++            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /NeedAppearances true /DA (/Helv 24 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>",
++            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
++            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [4 0 R] >>",
++            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (f) /V (XXXXXXXX) /DA (/Helv 24 Tf 0 g) /Rect [20 100 280 140] /F 4 /P 3 0 R >>",
++            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
++        ];
++        var pdf = new StringBuilder("%PDF-1.7\n");
++        var offsets = new List<int>();
++        for (var i = 0; i < objects.Length; i++)
++        {
++            offsets.Add(pdf.Length);
++            pdf.Append($"{i + 1} 0 obj\n{objects[i]}\nendobj\n");
++        }
++
++        var xref = pdf.Length;
++        pdf.Append($"xref\n0 {objects.Length + 1}\n0000000000 65535 f \n");
++        offsets.ForEach(offset => pdf.Append($"{offset:D10} 00000 n \n"));
++        pdf.Append($"trailer\n<< /Size {objects.Length + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
++        return Encoding.ASCII.GetBytes(pdf.ToString());
++    }
++
++    private static byte[] JpegWithOrientation(byte orientation)
++    {
++        using var bitmap = new SKBitmap(300, 200);
++        bitmap.Erase(SKColors.Red);
++        using (var canvas = new SKCanvas(bitmap))
++        using (var paint = new SKPaint { Color = SKColors.Blue })
++        {
++            canvas.DrawRect(150, 0, 150, 200, paint);
++        }
++
++        var jpeg = bitmap.Encode(SKEncodedImageFormat.Jpeg, 95).ToArray();
++        byte[] exif =
++        [
++            0xFF, 0xE1, 0x00, 0x22, .. "Exif\0\0"u8, .. "MM\0*"u8, 0, 0, 0, 8,
++            0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0, 0, 0, 0, 0
++        ];
++        return [.. jpeg[..2], .. exif, .. jpeg[2..]];
++    }
++
++    private static JsonElement Json(CallToolResult result) =>
++        JsonDocument.Parse(result.Content.OfType<TextContentBlock>().Single().Text).RootElement;
++
++    private static SKBitmap Image(CallToolResult result)
++    {
++        (result.IsError ?? false).Should().BeFalse(because: Json(result).ToString());
++        var block = result.Content.OfType<ImageContentBlock>().Single();
++        block.MimeType.Should().Be("image/jpeg");
++        return SKBitmap.Decode(block.DecodedData.ToArray());
++    }
++
++    private static void ShouldFail(CallToolResult result, string message)
++    {
++        result.IsError.Should().BeTrue();
++        result.Content.OfType<ImageContentBlock>().Should().BeEmpty();
++        Json(result).GetProperty("error").GetProperty("message").GetString().Should().Contain(message);
++    }
++
++    private static void ShouldBe(SKBitmap image, double x, double y, SKColor expected)
++    {
++        var actual = image.GetPixel((int)(image.Width * x), (int)(image.Height * y));
++        (Math.Abs(actual.Red - expected.Red) + Math.Abs(actual.Green - expected.Green) + Math.Abs(actual.Blue - expected.Blue))
++            .Should().BeLessThan(30, $"expected {expected} but found {actual}");
++    }
++
++    private static int DarkPixels(SKBitmap image) =>
++        image.Pixels.Count(p => p.Red < 80 && p.Green < 80 && p.Blue < 80);
++
++    private sealed class UnreadableStream : MemoryStream
++    {
++        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
++            throw new InvalidOperationException("The body must not be read.");
++    }
++}
+diff --git a/PaperlessMCP/PaperlessMCP.csproj b/PaperlessMCP/PaperlessMCP.csproj
+index 1ad66a0..d3f7dca 100644
+--- a/PaperlessMCP/PaperlessMCP.csproj
++++ b/PaperlessMCP/PaperlessMCP.csproj
+@@ -27,4 +27,8 @@
+     <PackageReference Include="Polly" Version="8.6.6" />
+   </ItemGroup>
+ 
++  <ItemGroup>
++    <PackageReference Include="PDFtoImage" Version="6.1.0" />
++  </ItemGroup>
++
+ </Project>
+diff --git a/PaperlessMCP/Tools/DocumentPageTools.cs b/PaperlessMCP/Tools/DocumentPageTools.cs
+new file mode 100644
+index 0000000..8eaa23e
+--- /dev/null
++++ b/PaperlessMCP/Tools/DocumentPageTools.cs
+@@ -0,0 +1,150 @@
++using System.ComponentModel;
++using System.Text.Json;
++using ModelContextProtocol.Protocol;
++using ModelContextProtocol.Server;
++using PaperlessMCP.Client;
++using PaperlessMCP.Models.Common;
++using PaperlessMCP.Utils;
++
++namespace PaperlessMCP.Tools;
++
++/// <summary>
++/// MCP tool that shows a document page as an image.
++/// </summary>
++[McpServerToolType]
++public static class DocumentPageTools
++{
++    /// <summary>Largest file read into memory for rendering.</summary>
++    internal const int MaxSourceBytes = 64 * 1024 * 1024;
++
++    // One render can take over 200 MB, so concurrent calls wait instead of adding up.
++    private static readonly SemaphoreSlim RenderGate = new(1, 1);
++
++    [McpServerTool(Name = "paperless_documents_view_page", ReadOnly = true, Destructive = false)]
++    [Description("View one page of a document as an image. Use this to check what the page really shows when the extracted text may be wrong or incomplete: figures, tick boxes, handwriting, stamps, signatures, tables. To read small print, call again with left/top/right/bottom set to the part of interest, which returns that part enlarged.")]
++    public static async Task<CallToolResult> ViewPage(
++        PaperlessClient client,
++        [Description("Document ID")] int id,
++        [Description("Page number, starting at 1")] int page = 1,
++        [Description("Left edge of the part to show, in percent of the page width")] double left = 0,
++        [Description("Top edge of the part to show, in percent of the page height")] double top = 0,
++        [Description("Right edge of the part to show, in percent of the page width")] double right = 100,
++        [Description("Bottom edge of the part to show, in percent of the page height")] double bottom = 100,
++        [Description("Show the file as uploaded (default). Set false for the archived PDF that Paperless generated, which is needed when the upload is an Office document, email or unsupported image format.")] bool original = true,
++        CancellationToken cancellationToken = default)
++    {
++        var region = new PageRegion(left, top, right, bottom);
++        if (!region.IsValid)
++        {
++            return Error(client, ErrorCodes.Validation,
++                "left, top, right and bottom are percentages from 0 to 100, with right and bottom at least 1 greater than left and top.");
++        }
++
++        await RenderGate.WaitAsync(cancellationToken).ConfigureAwait(false);
++        try
++        {
++            return await RenderAsync(client, id, page, region, original, cancellationToken).ConfigureAwait(false);
++        }
++        finally
++        {
++            // The file is large and the page is native memory the collector cannot see, so without
++            // this the files of earlier calls pile up until a small container runs out of memory.
++            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
++            RenderGate.Release();
++        }
++    }
++
++    // Separate from ViewPage so that the file is out of scope when ViewPage collects.
++    private static async Task<CallToolResult> RenderAsync(
++        PaperlessClient client, int id, int page, PageRegion region, bool original, CancellationToken cancellationToken)
++    {
++        try
++        {
++            var (file, error) = await client.OpenDocumentFileAsync(id, original, cancellationToken).ConfigureAwait(false);
++            if (error != null || file == null)
++            {
++                return Error(client, ErrorCodes.UpstreamError,
++                    $"Failed to download file for document {id}: {error ?? "empty response"}");
++            }
++
++            byte[] content;
++            await using (file)
++            {
++                if (file.ContentLength > MaxSourceBytes)
++                {
++                    return TooLarge(client, original);
++                }
++
++                if (file.ContentLength is { } length)
++                {
++                    // Sized up front so that a large file is held once, not copied as it grows.
++                    content = new byte[length];
++                    await file.CopyToAsync(new MemoryStream(content), cancellationToken).ConfigureAwait(false);
++                }
++                else
++                {
++                    (content, var exceeded) = await file.ReadAtMostAsync(MaxSourceBytes, cancellationToken).ConfigureAwait(false);
++                    if (exceeded)
++                    {
++                        return TooLarge(client, original);
++                    }
++                }
++            }
++
++            var rendered = await Task.Run(() => PageRenderer.Render(content, page, region), cancellationToken)
++                .ConfigureAwait(false);
++
++            var response = McpResponse<object>.Success(
++                new
++                {
++                    id,
++                    page,
++                    page_count = rendered.PageCount,
++                    source = original ? "original" : "archived",
++                    region = new { left = region.Left, top = region.Top, right = region.Right, bottom = region.Bottom },
++                    width = rendered.Width,
++                    height = rendered.Height
++                },
++                new McpMeta { PaperlessBaseUrl = client.BaseUrl });
++
++            return new CallToolResult
++            {
++                Content =
++                [
++                    new TextContentBlock { Text = JsonSerializer.Serialize(response) },
++                    ImageContentBlock.FromBytes(rendered.Jpeg, "image/jpeg")
++                ]
++            };
++        }
++        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
++        {
++            throw;
++        }
++        catch (PageRenderException ex)
++        {
++            return Error(client, ErrorCodes.Validation, ex.Message);
++        }
++        catch (Exception ex)
++        {
++            return Error(client, ErrorCodes.UpstreamError, $"Failed to render document {id}: {ex.Message}");
++        }
++    }
++
++    private static CallToolResult TooLarge(PaperlessClient client, bool original) =>
++        Error(client, ErrorCodes.Validation,
++            $"The file is larger than {MaxSourceBytes / (1024 * 1024)} MB, the most this tool can render."
++            + (original ? " Set original=false to try the archived PDF." : string.Empty));
++
++    private static CallToolResult Error(PaperlessClient client, string code, string message) => new()
++    {
++        IsError = true,
++        Content =
++        [
++            new TextContentBlock
++            {
++                Text = JsonSerializer.Serialize(McpErrorResponse.Create(
++                    code, message, meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }))
++            }
++        ]
++    };
++}
+diff --git a/PaperlessMCP/Utils/PageRenderer.cs b/PaperlessMCP/Utils/PageRenderer.cs
+new file mode 100644
+index 0000000..4fd4f13
+--- /dev/null
++++ b/PaperlessMCP/Utils/PageRenderer.cs
+@@ -0,0 +1,177 @@
++using PDFtoImage;
++using SkiaSharp;
++
++namespace PaperlessMCP.Utils;
++
++/// <summary>Part of a page, in percent of its width and height from the top left.</summary>
++public readonly record struct PageRegion(double Left, double Top, double Right, double Bottom)
++{
++    public bool IsValid =>
++        Left >= 0 && Top >= 0 && Right <= 100 && Bottom <= 100
++        && Right - Left >= 1 && Bottom - Top >= 1;
++}
++
++public sealed record RenderedPage(byte[] Jpeg, int Width, int Height, int PageCount);
++
++/// <summary>The request cannot be satisfied for this file; the message is meant for the caller.</summary>
++public sealed class PageRenderException(string message) : Exception(message);
++
++/// <summary>Renders one page of a PDF, or an image file, to a JPEG sized for a vision model.</summary>
++#pragma warning disable CA1416 // PDFtoImage supports every platform this server is published for.
++public static class PageRenderer
++{
++    /// <summary>Longest edge of the returned image. Vision models downscale beyond about this size.</summary>
++    public const int MaxOutputEdge = 2400;
++
++    /// <summary>
++    /// Bound on the decoded page held in memory: 64 MB at four bytes a pixel, which is an A4 page
++    /// at about 400 dpi.
++    /// </summary>
++    public const long MaxPagePixels = 16_000_000;
++
++    private const int JpegQuality = 80;
++
++    public static RenderedPage Render(byte[] file, int page, PageRegion region)
++    {
++        if (IsPdf(file))
++        {
++            return RenderPdf(file, page, region);
++        }
++
++        using var image = DecodeImage(file);
++        if (page != 1)
++        {
++            throw new PageRenderException("Page 1 is the only page: this file is a single image.");
++        }
++
++        return Encode(image, region, pageCount: 1);
++    }
++
++    // The header may be preceded by other bytes; PDF readers look within the first 1024.
++    private static bool IsPdf(byte[] file) =>
++        file.AsSpan(0, Math.Min(file.Length, 1024)).IndexOf("%PDF-"u8) >= 0;
++
++    private static RenderedPage RenderPdf(byte[] file, int page, PageRegion region)
++    {
++        var pageCount = Conversion.GetPageCount(new MemoryStream(file, writable: false));
++        if (page < 1 || page > pageCount)
++        {
++            throw new PageRenderException($"Page {page} does not exist: the document has {pageCount} page(s).");
++        }
++
++        var size = Conversion.GetPageSize(new MemoryStream(file, writable: false), page: page - 1);
++
++        // Scale so the requested region fills the output, without exceeding the memory bound.
++        var regionEdge = Math.Max(
++            size.Width * (region.Right - region.Left) / 100,
++            size.Height * (region.Bottom - region.Top) / 100);
++        var scale = Math.Min(
++            MaxOutputEdge / regionEdge,
++            Math.Sqrt(MaxPagePixels / ((double)size.Width * size.Height)));
++
++        // The whole page is rendered and then cropped, because RenderOptions.Bounds stretches
++        // the region to the page's proportions. Form fields and annotations are off by default
++        // and would leave ticks and filled-in values out.
++        using var bitmap = Conversion.ToImage(
++            new MemoryStream(file, writable: false),
++            page: page - 1,
++            options: new RenderOptions(
++                Width: Math.Max(1, (int)(size.Width * scale)),
++                Height: Math.Max(1, (int)(size.Height * scale)),
++                WithAnnotations: true,
++                WithFormFill: true));
++
++        return Encode(bitmap, region, pageCount);
++    }
++
++    private static SKBitmap DecodeImage(byte[] file)
++    {
++        using var data = SKData.CreateCopy(file);
++        using var codec = SKCodec.Create(data)
++            ?? throw new PageRenderException(
++                "This file is neither a PDF nor a supported image. Set original=false to view the archived PDF.");
++
++        var info = codec.Info;
++        if ((long)info.Width * info.Height > MaxPagePixels)
++        {
++            // Only some formats, JPEG among them, can decode at a reduced size.
++            var ratio = Math.Sqrt(MaxPagePixels / ((double)info.Width * info.Height));
++            var scaled = codec.GetScaledDimensions((float)ratio);
++            if ((long)scaled.Width * scaled.Height > MaxPagePixels)
++            {
++                throw new PageRenderException(
++                    $"This image is too large to view ({info.Width}x{info.Height}). Set original=false to view the archived PDF.");
++            }
++
++            info = info.WithSize(scaled.Width, scaled.Height);
++        }
++
++        var bitmap = new SKBitmap(info.WithColorType(SKColorType.Bgra8888).WithAlphaType(SKAlphaType.Premul));
++        var result = codec.GetPixels(bitmap.Info, bitmap.GetPixels());
++        if (result is not (SKCodecResult.Success or SKCodecResult.IncompleteInput))
++        {
++            bitmap.Dispose();
++            throw new PageRenderException($"This image could not be decoded ({result}).");
++        }
++
++        return ApplyOrigin(bitmap, codec.EncodedOrigin);
++    }
++
++    // Cameras store the sensor's orientation and record how to turn it upright.
++    private static SKBitmap ApplyOrigin(SKBitmap source, SKEncodedOrigin origin)
++    {
++        if (origin is SKEncodedOrigin.TopLeft)
++        {
++            return source;
++        }
++
++        float w = source.Width, h = source.Height;
++        var (matrix, swap) = origin switch
++        {
++            SKEncodedOrigin.TopRight => (new SKMatrix(-1, 0, w, 0, 1, 0, 0, 0, 1), false),
++            SKEncodedOrigin.BottomRight => (new SKMatrix(-1, 0, w, 0, -1, h, 0, 0, 1), false),
++            SKEncodedOrigin.BottomLeft => (new SKMatrix(1, 0, 0, 0, -1, h, 0, 0, 1), false),
++            SKEncodedOrigin.LeftTop => (new SKMatrix(0, 1, 0, 1, 0, 0, 0, 0, 1), true),
++            SKEncodedOrigin.RightTop => (new SKMatrix(0, -1, h, 1, 0, 0, 0, 0, 1), true),
++            SKEncodedOrigin.RightBottom => (new SKMatrix(0, -1, h, -1, 0, w, 0, 0, 1), true),
++            SKEncodedOrigin.LeftBottom => (new SKMatrix(0, 1, 0, -1, 0, w, 0, 0, 1), true),
++            _ => (SKMatrix.Identity, false)
++        };
++
++        using (source)
++        {
++            var upright = new SKBitmap(swap ? source.Height : source.Width, swap ? source.Width : source.Height);
++            using var canvas = new SKCanvas(upright);
++            canvas.SetMatrix(matrix);
++            using var image = SKImage.FromBitmap(source);
++            canvas.DrawImage(image, 0, 0, new SKSamplingOptions(SKFilterMode.Nearest));
++            return upright;
++        }
++    }
++
++    private static RenderedPage Encode(SKBitmap page, PageRegion region, int pageCount)
++    {
++        var crop = new SKRect(
++            (float)(page.Width * region.Left / 100),
++            (float)(page.Height * region.Top / 100),
++            (float)(page.Width * region.Right / 100),
++            (float)(page.Height * region.Bottom / 100));
++        var shrink = Math.Min(1, MaxOutputEdge / Math.Max(crop.Width, crop.Height));
++        var width = Math.Max(1, (int)Math.Round(crop.Width * shrink));
++        var height = Math.Max(1, (int)Math.Round(crop.Height * shrink));
++
++        using var output = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque));
++        using (var canvas = new SKCanvas(output))
++        using (var pixels = page.PeekPixels())
++        using (var source = SKImage.FromPixels(pixels)) // shares the page's memory; FromBitmap would copy it
++        {
++            canvas.Clear(SKColors.White);
++            canvas.DrawImage(
++                source, crop, new SKRect(0, 0, width, height),
++                new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear));
++        }
++
++        using var jpeg = output.Encode(SKEncodedImageFormat.Jpeg, JpegQuality);
++        return new RenderedPage(jpeg.ToArray(), width, height, pageCount);
++    }
++}
