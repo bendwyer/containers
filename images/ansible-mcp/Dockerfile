@@ -1,7 +1,7 @@
 # Upstream stopped publishing the server to npm after 26.6.0, and its own
 # image is amd64-only. Every release attaches the VS Code extension, which
 # carries the same bundled server, so this takes it from there.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS fetch
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS fetch
 ARG VERSION
 RUN apk add --no-cache curl unzip
 RUN curl -fsSL --retry 3 -o /tmp/ansible.vsix \
