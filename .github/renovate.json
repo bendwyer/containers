@@ -7,6 +7,7 @@
   "rebaseWhen": "behind-base-branch",
   "separateMinorPatch": true,
   "github-actions": { "enabled": false },
+  "lockFileMaintenance": { "enabled": true },
   "customManagers": [
     {
       "description": "Alpine release embedded in a compound tag; the dockerfile manager preserves the suffix and never moves it.",
@@ -87,6 +88,11 @@
     {
       "description": "A digest bump carries no version to gate on, and a ref-tracked dep is neither docker nor npm, so the rules above never reach either.",
       "matchUpdateTypes": ["digest"],
+      "automerge": true
+    },
+    {
+      "description": "Refreshes indirect npm dependencies, which no other rule reaches. The image build runs the tests.",
+      "matchUpdateTypes": ["lockFileMaintenance"],
       "automerge": true
     },
     {
