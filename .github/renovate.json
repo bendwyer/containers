@@ -46,9 +46,17 @@
   ],
   "packageRules": [
     {
-      "description": "A FEX release is a bare YYMM number, which semver rejects outright.",
+      "description": "A FEX release is a bare YYMM number, which semver rejects outright. Bumping the image version keeps the previous FEX build under its own tag.",
       "matchPackageNames": ["FEX-Emu/FEX"],
-      "versioning": "loose"
+      "versioning": "loose",
+      "bumpVersions": [
+        {
+          "name": "valheim-server image version",
+          "filePatterns": ["images/valheim-server/get-version.sh"],
+          "matchStrings": ["echo \"(?<version>\\d+\\.\\d+\\.\\d+)\""],
+          "bumpType": "minor"
+        }
+      ]
     },
     {
       "description": "Pin digests for all docker images.",
