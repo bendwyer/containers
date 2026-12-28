@@ -111,7 +111,7 @@ runner. `FEX_VARIANT` forces a choice at runtime.
 | Variable | Default | Notes |
 |---|---|---|
 | `VALHEIM_SERVER_NAME` | | Required. |
-| `VALHEIM_PASSWORD` | | Required when public. At least 5 characters, and must not appear in the server or world name. |
+| `VALHEIM_PASSWORD` | | Required when public. At least 5 characters, and must not appear in the server name. |
 | `VALHEIM_PASSWORD_FILE` | | Read the password from a file instead. |
 | `VALHEIM_WORLD` | `Dedicated` | Created if it does not exist. |
 | `VALHEIM_PORT` | `2456` | Valheim uses this port and the next. |

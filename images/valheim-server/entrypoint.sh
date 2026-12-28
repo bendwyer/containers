@@ -47,8 +47,8 @@ if [[ -n ${password} ]]; then
     echo "error: VALHEIM_PASSWORD must be at least 5 characters" >&2
     exit 1
   fi
-  if [[ ${name} == *"${password}"* || ${world} == *"${password}"* ]]; then
-    echo "error: VALHEIM_PASSWORD must not appear in the server or world name" >&2
+  if [[ ${name} == *"${password}"* ]]; then
+    echo "error: VALHEIM_PASSWORD must not appear in the server name" >&2
     exit 1
   fi
 fi
