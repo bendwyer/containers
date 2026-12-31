@@ -4,7 +4,7 @@ FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf6
 
 ARG TARGETARCH
 # renovate: datasource=npm depName=@anthropic-ai/claude-code
-ARG CLAUDE_CODE_VERSION=2.1.355
+ARG CLAUDE_CODE_VERSION=2.1.358
 # renovate: datasource=npm depName=@earendil-works/pi-coding-agent
 ARG PI_VERSION=1.11.0
 # renovate: datasource=github-releases depName=cli/cli extractVersion=^v(?<version>.+)$
