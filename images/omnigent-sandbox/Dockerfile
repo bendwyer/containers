@@ -37,20 +37,19 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
   && gh --version
 
 COPY requirements.txt /tmp/requirements.txt
-# On Kubernetes, OpenShell copies /sandbox to a volume and lets a sandbox write only there and
-# to /tmp, so the venv lives in it. The Claude SDK bundles a second Claude Code, which is
-# removed because Omnigent prefers the one installed above.
-RUN python -m venv /sandbox/.venv \
-  && /sandbox/.venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
-  && rm /sandbox/.venv/lib/python*/site-packages/claude_agent_sdk/_bundled/claude \
-  && chown -R sandbox:sandbox /sandbox/.venv \
-  && echo 'export PATH="/sandbox/.venv/bin:${PATH}"' > /etc/profile.d/omnigent-venv.sh \
+# OpenShell copies /sandbox onto a new volume at every launch, so the venv stays out of it. The
+# Claude SDK bundles a second Claude Code, which is removed because Omnigent prefers the one
+# installed above.
+RUN python -m venv /opt/venv \
+  && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
+  && rm /opt/venv/lib/python*/site-packages/claude_agent_sdk/_bundled/claude \
+  && echo 'export PATH="/opt/venv/bin:${PATH}"' > /etc/profile.d/omnigent-venv.sh \
   && rm /tmp/requirements.txt
 
-ENV VIRTUAL_ENV=/sandbox/.venv \
+ENV VIRTUAL_ENV=/opt/venv \
   IS_SANDBOX=1 \
   PYTHONUNBUFFERED=1 \
-  PATH=/sandbox/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  PATH=/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 COPY policy.yaml /etc/openshell/policy.yaml
 WORKDIR /sandbox
