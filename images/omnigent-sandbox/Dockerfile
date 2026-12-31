@@ -8,7 +8,7 @@ ARG CLAUDE_CODE_VERSION=2.1.358
 # renovate: datasource=npm depName=@earendil-works/pi-coding-agent
 ARG PI_VERSION=1.12.0
 # renovate: datasource=github-releases depName=cli/cli extractVersion=^v(?<version>.+)$
-ARG GH_VERSION=2.103.0
+ARG GH_VERSION=2.103.3
 
 # OpenShell requires iproute2, nftables and a user named sandbox.
 RUN apt-get update \
