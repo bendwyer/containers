@@ -91,6 +91,13 @@
       "automerge": true
     },
     {
+      "description": "GitHub CLI comes from a GitHub release, which the automerge rules above do not cover. The image build runs it.",
+      "matchDatasources": ["github-releases"],
+      "matchPackageNames": ["cli/cli"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true
+    },
+    {
       "description": "Refreshes indirect npm dependencies, which no other rule reaches. The image build runs the tests.",
       "matchUpdateTypes": ["lockFileMaintenance"],
       "automerge": true
