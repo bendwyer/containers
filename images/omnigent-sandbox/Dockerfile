@@ -19,6 +19,8 @@ RUN apt-get update \
   && useradd -m -d /sandbox -u 1000660000 -g sandbox sandbox \
   && chmod 755 /sandbox
 
+# Omnigent reads files inside Pi's npm package and runs helpers with Node, so Pi's standalone
+# binary is not a replacement.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
