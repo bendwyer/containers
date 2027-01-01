@@ -5,13 +5,17 @@ Reviews open pull requests that carry the `agent-review` label. It runs once and
 
 It removes the label and sends the diff to [Omnigent](https://github.com/omnigent-ai/omnigent) sessions. Three reviewers each look for one kind of problem, and a challenger then tries to disprove what they found. The result is posted as a review. Each finding on a line the diff shows gets its own conversation and a line in the summary. The rest are in the summary in full, with what the challenger dismissed and why. A review that finished and read the whole change collapses the job's earlier summaries. Conversations stay open until a person resolves them. The roles follow [Fullsend's review agents](https://github.com/fullsend-ai/agents).
 
+The summary also shows a risk rating: how much harm the change could do if it went wrong, and how hard that is to undo. Each reviewer rates it and the highest is shown. It never affects the check.
+
+If nothing changed since the last finished review, no agent runs and the earlier result goes on the commit again. That means the same diff, title, description and base branch, so a rebase that leaves the diff alone does not need a new review.
+
 It also sets an `agent-review` check on the commit:
 
 - **Passes** when every reviewer finished, read the whole change and found nothing critical or high. Milder problems are counted in the check's title.
 - **Fails** when a problem is critical or high.
-- **Needs a person** when the review is incomplete, the diff was too long to read in full, the change has binary files, critical or high problems were left out because one reviewer found more than 30, or the pull request comes from a fork. GitHub does not count this as a pass.
+- **Needs a person** when the review is incomplete, the diff was too long to read in full, the change has binary files, critical or high problems were left out because one reviewer found more than 30, the challenger dismissed a critical or high problem or lowered a critical one to medium or low, or the pull request comes from a fork. GitHub does not count this as a pass.
 
-The check belongs to a commit, so a new push needs a new review. Changing the base branch does not: the old result stays, although the diff is different. Another pull request with the same latest commit shows the result too, even if it has a different base. Ask for a new review in both cases.
+The check belongs to a commit, so label the pull request again after a push. Changing the base branch does not: the old result stays, although the diff is different. Another pull request with the same latest commit shows the result too, even if it has a different base. Ask for a new review in both cases.
 
 If the check is made required, every pull request needs a review. Select this GitHub App as the expected source, or anything that can write checks could pass it.
 

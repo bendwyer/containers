@@ -5,6 +5,7 @@ found. None of them holds a credential that can write to GitHub. This job fetche
 the answers and posts them.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -41,10 +42,17 @@ LOOKS_SECRET = re.compile(
 )
 
 FINDINGS_FORMAT = """\
-Reply with one JSON array and nothing else. Use [] if you find nothing. Each finding is:
-{"severity": "critical|high|medium|low", "file": "<path>", "line": <line in the new file, or null>,
- "title": "<the problem in under 12 words>", "description": "<what goes wrong, and when>",
- "remediation": "<the fix>"}
+Reply with one JSON object and nothing else. Use [] if you find nothing:
+{"risk": {"level": "critical|high|medium|low", "reason": "<one short sentence>"},
+ "findings": [{"severity": "critical|high|medium|low", "file": "<path>",
+  "line": <line in the new file, or null>, "title": "<the problem in under 12 words>",
+  "description": "<what goes wrong, and when>", "remediation": "<the fix>"}]}
+The risk is how much harm the change could do if it went wrong, and how hard that is to undo. Rate
+it even if you find nothing. It is about what the change touches, not the problems you found:
+- low: little or nothing that runs is affected, and a revert undoes it.
+- medium: one service could break, and a revert undoes it.
+- high: several services could break, or access could become wider than intended.
+- critical: data or secrets could be lost or exposed, or a revert would not undo the harm.
 Count the line from the hunk header, and use null if you are not sure of it. Put code in backticks.
 Never claim to have checked more than you did.
 """
@@ -58,7 +66,7 @@ query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       comments(last: 100) { nodes { id body isMinimized viewerDidAuthor } }
-      reviews(last: 100) { nodes { id body isMinimized viewerDidAuthor } }
+      reviews(last: 100) { nodes { id body isMinimized viewerDidAuthor commit { oid } } }
     }
   }
 }
@@ -197,16 +205,27 @@ def parse(answer, opening, wanted):
     decoder = json.JSONDecoder()
     for start in re.finditer(re.escape(opening), answer):
         try:
-            value, _ = decoder.raw_decode(answer, start.start())
+            value, end = decoder.raw_decode(answer, start.start())
         except ValueError:
             continue
-        if wanted(value):
+        if wanted(value, answer[: start.start()], answer[end:]):
             return value
     raise ReviewError("an answer was not the JSON it was asked for")
 
 
-def is_findings(value):
-    return bool(value) and all(isinstance(item, dict) and "title" in item for item in value)
+def is_review(value, before, after):
+    findings = value.get("findings")
+    if not isinstance(findings, list):
+        return False
+    if findings:
+        return all(isinstance(item, dict) and "title" in item for item in findings)
+    # An empty list counts only on lines of its own at the end, not inside a sentence.
+    alone = re.search(r"(?:^|\n)\s*(?:```(?:json)?\s*)?$", before)
+    return bool(alone and re.fullmatch(r"\s*(?:```)?\s*", after))
+
+
+def is_verdict(value, before, after):
+    return "kept" in value or "removed" in value
 
 
 def holds_secret(text):
@@ -233,16 +252,15 @@ def rank(finding):
     return SEVERITIES.index(finding["severity"])
 
 
-def read_findings(answer, reviewer):
-    try:
-        items = parse(answer, "[", is_findings)
-    except ReviewError:
-        # An empty list counts only on a line of its own at the end, not inside a sentence.
-        if not re.search(r"(?:^|\n)\s*(?:```(?:json)?\s*)?\[\s*\]\s*(?:```)?\s*$", answer):
-            raise
-        items = []
+def read_review(answer, reviewer):
+    """Return the findings, worst first, and the risk rating, or None if it is missing or odd."""
+    value = parse(answer, "{", is_review)
+    rating, risk = value.get("risk"), None
+    if isinstance(rating, dict) and rating.get("level") in SEVERITIES:
+        reason = clean(rating.get("reason"), 300)
+        risk = {"severity": rating["level"], "reason": reason, "reviewer": reviewer}
     findings = []
-    for item in items:
+    for item in value["findings"]:
         line = item.get("line")
         findings.append(
             {
@@ -256,12 +274,12 @@ def read_findings(answer, reviewer):
                 "reviewer": reviewer,
             }
         )
-    return sorted(findings, key=rank)
+    return sorted(findings, key=rank), risk
 
 
 def judge(findings, answer):
     """Apply the challenger's answer. A finding it forgot, or used twice, is kept as it was."""
-    verdict = parse(answer, "{", lambda value: "kept" in value or "removed" in value)
+    verdict = parse(answer, "{", is_verdict)
     left = dict(enumerate(findings, 1))
 
     def take(entry):
@@ -282,6 +300,13 @@ def judge(findings, answer):
         if reason := clean(entry.get("reason"), 1000):
             removed += [f | {"reason": reason} for f in take(entry)]
     return [*kept, *left.values()], removed
+
+
+def count_overruled(kept, removed):
+    """Count the serious problems that only the challenger's word keeps from failing the check."""
+    dismissed = sum(f["severity"] in BLOCKING for f in removed)
+    # High to medium is ordinary judgment. Critical to medium is not.
+    return dismissed + sum(f.get("was") == "critical" and f["severity"] not in BLOCKING for f in kept)
 
 
 def markdown(text):
@@ -314,8 +339,20 @@ def location(repo, sha, finding):
     return f"[`{label}`]({url}{f'#L{line}' if line else ''})"
 
 
+def problems(count):
+    return f"{count} problem{'' if count == 1 else 's'}"
+
+
 def count_of(kept):
-    return f"{len(kept)} problem{'' if len(kept) == 1 else 's'} found." if kept else "No problems found."
+    return f"{problems(len(kept))} found." if kept else "No problems found."
+
+
+def risk_line(risks):
+    """Show the highest rating, so one misled reviewer cannot lower it. It never affects the check."""
+    if not risks:
+        return "**Risk: not rated**"
+    worst = min(risks, key=rank)
+    return f"**Risk: {worst['severity']}** ({worst['reviewer']}) {markdown(worst['reason'])}".rstrip()
 
 
 def heading(finding):
@@ -403,6 +440,12 @@ def post(token, repo, number, sha, texts, whole_text):
     return json.loads(answer)
 
 
+def fingerprint(pull, diff):
+    """Identify everything the agents are told about a change."""
+    told = [pull["title"], pull["body"], pull["base"]["ref"], diff]
+    return hashlib.sha256(json.dumps(told).encode()).hexdigest()
+
+
 def graphql(token, query, **variables):
     body = {"query": query, "variables": variables}
     answer = json.loads(call("POST", f"{GITHUB}/graphql", token, body))
@@ -411,16 +454,44 @@ def graphql(token, query, **variables):
     return answer["data"]
 
 
+def own_results(token, repo, number):
+    """Return this job's comments and its reviews on a pull request, oldest first."""
+    owner, name = repo.split("/")
+    found = graphql(token, RESULTS, owner=owner, name=name, number=number)
+    pull = found["repository"]["pullRequest"]
+
+    def ours(result):
+        # Anyone could copy the opening words, and the App may post other things.
+        return result["viewerDidAuthor"] and result["body"].startswith((NOTE, UNFINISHED))
+
+    return [list(filter(ours, pull[kind]["nodes"])) for kind in ("comments", "reviews")]
+
+
+def find_same(token, repo, number, mark):
+    """Return the finished check of the newest review if it covered exactly this change."""
+    try:
+        _, reviews = own_results(token, repo, number)
+        if not reviews:
+            return None
+        # After a rebase the earlier review is on a commit the pull request no longer has.
+        url = f"{GITHUB}/repos/{repo}/commits/{reviews[-1]['commit']['oid']}/check-runs"
+        query = f"?check_name={LABEL}&filter=all&per_page=100"
+        for check in json.loads(call("GET", url + query, token))["check_runs"]:
+            # A workflow could make a check with the same name and mark.
+            ours = check["app"]["client_id"] == os.environ["APP_CLIENT_ID"]
+            if ours and check["status"] == "completed" and check["external_id"] == mark:
+                return check
+    except Exception as error:  # Only costs another review.
+        print(f"{repo}#{number}: earlier result not found: {error!r}", file=sys.stderr, flush=True)
+    return None
+
+
 def collapse_older(token, repo, number, newest):
     """Fold this job's earlier results. Conversations stay open until a person resolves them."""
-    owner, name = repo.split("/")
     try:
-        found = graphql(token, RESULTS, owner=owner, name=name, number=number)
-        pull = found["repository"]["pullRequest"]
-        for result in pull["comments"]["nodes"] + pull["reviews"]["nodes"]:
-            # Anyone could copy the opening words, and the App may post other things.
-            ours = result["viewerDidAuthor"] and result["body"].startswith((NOTE, UNFINISHED))
-            if ours and not result["isMinimized"] and result["id"] != newest:
+        comments, reviews = own_results(token, repo, number)
+        for result in comments + reviews:
+            if not result["isMinimized"] and result["id"] != newest:
                 graphql(token, COLLAPSE, id=result["id"])
     except Exception as error:  # Only looks are affected.
         print(f"{repo}#{number}: older results not collapsed: {error!r}", file=sys.stderr, flush=True)
@@ -432,10 +503,15 @@ def start_check(token, repo, sha):
     return json.loads(call("POST", f"{GITHUB}/repos/{repo}/check-runs", token, body))["id"]
 
 
-def finish_check(token, repo, check, conclusion, title, link):
-    """Show the result on the check and return whether that worked. Until then it is not a pass."""
+def finish_check(token, repo, check, conclusion, title, link, mark=None):
+    """Show the result on the check and return whether that worked. Until then it is not a pass.
+
+    With a mark, a later review of the same change reuses the result.
+    """
     output = {"title": title, "summary": f"[Read the review]({link})"}
     body = {"status": "completed", "conclusion": conclusion, "details_url": link, "output": output}
+    if mark:
+        body["external_id"] = mark
     try:
         call("PATCH", f"{GITHUB}/repos/{repo}/check-runs/{check}", token, body)
     except Exception as error:  # The comment may already be posted.
@@ -452,6 +528,11 @@ def review(token, repo, pull, check):
     now = json.loads(call("GET", url, token))
     if (now["head"]["sha"], now["base"]["ref"]) != (pull["head"]["sha"], pull["base"]["ref"]):
         raise ReviewError("the pull request changed while its diff was read")
+    mark = fingerprint(pull, diff)
+    if same := find_same(token, repo, number, mark):
+        print(f"{repo}#{number}: nothing changed since {same['details_url']}", flush=True)
+        result = same["conclusion"], same["output"]["title"], same["details_url"]
+        return finish_check(token, repo, check, *result, mark)
     shown = lines_in(diff)
     notes, gap, partial = [], None, False
     if BINARY.search(diff):
@@ -477,7 +558,7 @@ def review(token, repo, pull, check):
     def run(agent):
         try:
             session, answer = ask(agent, *place, f"{FINDINGS_FORMAT}\n{change}")
-            found = read_findings(answer, agent.removesuffix("-review"))
+            found = read_review(answer, agent.removesuffix("-review"))
             release(session)
         except SecretError:
             raise
@@ -487,9 +568,11 @@ def review(token, repo, pull, check):
         return found
 
     with ThreadPoolExecutor() as pool:
-        results = list(pool.map(run, agents))
-    if all(found is None for found in results):
+        answers = list(pool.map(run, agents))
+    if not any(answers):
         raise ReviewError("no reviewer finished")
+    results = [answer and answer[0] for answer in answers]
+    risks = [answer[1] for answer in answers if answer and answer[1]]
     complete = None not in results
     for agent, found in zip(agents, results):
         if found is None:
@@ -518,6 +601,11 @@ def review(token, repo, pull, check):
             notes.append(f"The challenger did not finish, so these findings are unchecked. {RETRY}")
             complete = False
 
+    if overruled := count_overruled(kept, removed):
+        which = f"The challenger dismissed or lowered {problems(overruled)} rated critical or high."
+        notes.append(f"{which} A person must check that.")
+    notes.insert(0, risk_line(risks))
+
     sha = pull["head"]["sha"]
     on_lines = [f for f in sorted(kept, key=rank) if (f["file"], f["line"]) in shown]
     comments = [
@@ -534,11 +622,13 @@ def review(token, repo, pull, check):
         result = "action_required", "The review is incomplete."
     elif gap:
         result = "action_required", gap
+    elif overruled:
+        result = "action_required", f"Critical or high, but overruled: {overruled}. A person must check."
     elif not inside:
         result = "action_required", f"{count_of(kept)} A person must check outside changes."
     else:
         result = "success", count_of(kept) + (" None is critical or high." if kept else "")
-    checked = finish_check(token, repo, check, *result, posted["html_url"])
+    checked = finish_check(token, repo, check, *result, posted["html_url"], mark if complete else None)
     if complete and not partial:  # Otherwise it does not replace an earlier one.
         collapse_older(token, repo, number, posted["node_id"])
     return checked and complete
