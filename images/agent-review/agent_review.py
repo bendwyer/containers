@@ -42,7 +42,8 @@ LOOKS_SECRET = re.compile(
 )
 
 FINDINGS_FORMAT = """\
-Reply with one JSON object and nothing else. Use [] if you find nothing:
+Reply with one JSON object and nothing else. Always include both keys, and if you find nothing, set
+"findings" to []:
 {"risk": {"level": "critical|high|medium|low", "reason": "<one short sentence>"},
  "findings": [{"severity": "critical|high|medium|low", "file": "<path>",
   "line": <line in the new file, or null>, "title": "<the problem in under 12 words>",
@@ -305,8 +306,8 @@ def judge(findings, answer):
 def count_overruled(kept, removed):
     """Count the serious problems that only the challenger's word keeps from failing the check."""
     dismissed = sum(f["severity"] in BLOCKING for f in removed)
-    # High to medium is ordinary judgment. Critical to medium is not.
-    return dismissed + sum(f.get("was") == "critical" and f["severity"] not in BLOCKING for f in kept)
+    # One step down is ordinary judgment. Two or more is not.
+    return dismissed + sum("was" in f and rank(f) - SEVERITIES.index(f["was"]) > 1 for f in kept)
 
 
 def markdown(text):
@@ -441,8 +442,10 @@ def post(token, repo, number, sha, texts, whole_text):
 
 
 def fingerprint(pull, diff):
-    """Identify everything the agents are told about a change."""
-    told = [pull["title"], pull["body"], pull["base"]["ref"], diff]
+    """Identify everything the agents are told about a change, and where it comes from."""
+    # A fork can hold the same commit as a branch here, whose pass it must not get.
+    source = [pull["number"], (pull["head"]["repo"] or {}).get("full_name")]
+    told = [*source, pull["title"], pull["body"], pull["base"]["ref"], diff]
     return hashlib.sha256(json.dumps(told).encode()).hexdigest()
 
 
@@ -468,7 +471,7 @@ def own_results(token, repo, number):
 
 
 def find_same(token, repo, number, mark):
-    """Return the finished check of the newest review if it covered exactly this change."""
+    """Return the newest finished check if it covered exactly this change."""
     try:
         _, reviews = own_results(token, repo, number)
         if not reviews:
@@ -476,11 +479,16 @@ def find_same(token, repo, number, mark):
         # After a rebase the earlier review is on a commit the pull request no longer has.
         url = f"{GITHUB}/repos/{repo}/commits/{reviews[-1]['commit']['oid']}/check-runs"
         query = f"?check_name={LABEL}&filter=all&per_page=100"
-        for check in json.loads(call("GET", url + query, token))["check_runs"]:
+        finished = [
+            check
+            for check in json.loads(call("GET", url + query, token))["check_runs"]
             # A workflow could make a check with the same name and mark.
-            ours = check["app"]["client_id"] == os.environ["APP_CLIENT_ID"]
-            if ours and check["status"] == "completed" and check["external_id"] == mark:
-                return check
+            if check["app"]["client_id"] == os.environ["APP_CLIENT_ID"] and check["status"] == "completed"
+        ]
+        # An older one may match too, but a newer result must not be undone.
+        newest = max(finished, key=lambda check: check["id"], default=None)
+        if newest and newest["external_id"] == mark:
+            return newest
     except Exception as error:  # Only costs another review.
         print(f"{repo}#{number}: earlier result not found: {error!r}", file=sys.stderr, flush=True)
     return None

@@ -436,7 +436,7 @@ class AgentReview(unittest.TestCase):
         """Run a review, then forget it apart from what GitHub would still know."""
         self.run_job()
         (start,), (end,) = self.sent("POST", "/check-runs"), self.sent("PATCH", "/check-runs/7")
-        mine = {"app": {"client_id": "app"}, "external_id": None}
+        mine = {"app": {"client_id": "app"}, "external_id": None, "id": 5}
         self.earlier = [mine | start | end]
         body = {"body": self.job.NOTE, "viewerDidAuthor": True, "isMinimized": False}
         self.results["reviews"] = [body | {"id": "first", "commit": {"oid": start["head_sha"]}}]
@@ -481,6 +481,13 @@ class AgentReview(unittest.TestCase):
             "description": lambda: setattr(self, "pushed", {"body": "Now described"}),
             "base": lambda: setattr(self, "pushed", other),
             "check from another app": lambda: change_check(app={"client_id": "someone"}),
+            "newer result for another change": lambda: self.earlier.append(
+                self.earlier[0] | {"id": 6, "external_id": "other", "conclusion": "failure"}
+            ),
+            "newer result that did not finish": lambda: self.earlier.insert(
+                0, self.earlier[0] | {"id": 6, "external_id": None}
+            ),
+            "another pull request": lambda: setattr(self, "pulls", [pull(number=2)]),
             "check without an app": lambda: change_check(app=None),
             "check still running": lambda: change_check(status="in_progress"),
             "review by someone else": lambda: self.results["reviews"][0].update(viewerDidAuthor=False),
@@ -493,6 +500,26 @@ class AgentReview(unittest.TestCase):
                 change()
                 self.assertFalse(self.run_job())
                 self.assertEqual(sorted(self.sessions), sorted(INSIDE))
+
+    def test_a_fork_does_not_get_the_pass_of_a_branch(self):
+        for head in ("stranger/app", None):
+            with self.subTest(head=head):
+                self.setUp()
+                self.review_once()
+                self.pulls = [pull(head=head)]
+                self.assertFalse(self.run_job())
+                self.assertEqual(self.sessions, ["outside-pr-review"])
+                self.assertEqual(self.check(), ("abc123", "action_required"))
+
+    def test_the_newest_result_is_reused_while_a_check_is_running(self):
+        self.review_once()
+        self.earlier += [
+            self.earlier[0] | {"id": 4, "external_id": "other"},
+            self.earlier[0] | {"id": 7, "external_id": None, "status": "in_progress"},
+            self.earlier[0] | {"id": 8, "external_id": "x", "app": {"client_id": "someone"}},
+        ]
+        self.assertFalse(self.run_job())
+        self.assertEqual(self.sessions, [])
 
     def test_an_unfinished_review_is_never_reused(self):
         for broken in (("intent-review",), AGENTS):
@@ -813,7 +840,8 @@ class AgentReview(unittest.TestCase):
                     ("critical", "medium", "action_required"),
                     ("critical", "low", "action_required"),
                     ("high", "medium", "success"),
-                    ("high", "low", "success"),
+                    ("high", "low", "action_required"),
+                    ("medium", "low", "success"),
                 )
             ),
             ("one reviewer failed", {"broken": ("intent-review",)}, "action_required"),
