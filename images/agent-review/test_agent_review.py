@@ -25,15 +25,18 @@ ALLOWED = [
     ("GET", REPO + r"/pulls/\d+"),
     ("DELETE", REPO + r"/issues/\d+/labels/agent-review"),
     ("POST", REPO + r"/issues/\d+/comments"),
+    ("POST", REPO + r"/check-runs"),
     ("POST", r"/om/oauth/token"),
     ("GET", r"/om/v1/agents"),
     ("POST", r"/om/v1/sessions"),
+    ("GET", r"/om/v1/sessions\?visibility=mine&order=asc&limit=1000"),
     ("PUT", r"/om/v1/sessions/s\d+/permissions"),
     ("GET", r"/om/v1/sessions/s\d+"),
     ("GET", r"/om/v1/sessions/s\d+/items\?order=desc&limit=20"),
     ("DELETE", r"/om/v1/sessions/s\d+"),
 ]
 GITHUB_TOKEN, OMNIGENT_TOKEN, MACHINE_SECRET = "github-token", "omnigent-token", "machine-secret"
+COMMENT_URL = "https://github.com/me/app/pull/1#issuecomment-1"
 INSIDE = ("correctness-review", "security-review", "intent-review")
 AGENTS = (*INSIDE, "challenge-review", "outside-pr-review")
 
@@ -73,9 +76,17 @@ class Fake(BaseHTTPRequestHandler):
         elif "/pulls?" in path:
             answer = [p for p in world.pulls if path.startswith(f"/gh/repos/{p['in']}/")]
         elif re.search(r"/pulls/\d+$", path):
-            if self.headers["Accept"] != "application/vnd.github.diff":
-                world.problems.append("the diff was not asked for as a diff")
-            answer = world.diff
+            if self.headers["Accept"] == "application/vnd.github.diff":
+                answer = world.diff
+            else:
+                number = int(path.rsplit("/", 1)[1])
+                answer = next(p for p in world.pulls if p["number"] == number) | world.pushed
+        elif path.endswith("/comments"):
+            answer = {"html_url": COMMENT_URL}
+        elif path.endswith("/check-runs"):
+            status = 500 if world.checks_down else 201
+        elif "/sessions?" in path:
+            answer = {"data": world.old}
         elif path == "/om/v1/agents":
             answer = {"data": [{"name": name, "id": f"id-{name}"} for name in AGENTS]}
         elif path == "/om/v1/sessions":
@@ -152,6 +163,7 @@ class AgentReview(unittest.TestCase):
         self.pulls, self.diff = [pull()], "+ a line"
         self.lock, self.sessions = threading.Lock(), []
         self.answers, self.broken = {}, ()
+        self.old, self.pushed, self.checks_down = [], {}, False
 
     def agent(self, path):
         return self.sessions[int(re.search(r"/s(\d+)", path).group(1)) - 1]
@@ -173,6 +185,12 @@ class AgentReview(unittest.TestCase):
     def comment(self):
         (body,) = self.sent("POST", "/comments")
         return body["body"]
+
+    def check(self):
+        (body,) = self.sent("POST", "/check-runs")
+        self.assertEqual(body["name"], "agent-review")
+        self.assertEqual(body["details_url"], COMMENT_URL)
+        return body["head_sha"], body["conclusion"]
 
     def render(self, **changes):
         found = self.job.read_findings(json.dumps([finding(**changes)]), "security")
@@ -230,10 +248,10 @@ class AgentReview(unittest.TestCase):
         self.assertEqual(self.sent("POST", "/v1/sessions"), [])
         self.assertEqual(self.sent("POST", "/comments"), [])
 
-    def test_github_token_can_only_work_with_pull_requests(self):
+    def test_github_token_can_only_work_with_pull_requests_and_checks(self):
         self.run_job()
         for body in self.sent("POST", "/access_tokens"):
-            self.assertEqual(body, {"permissions": {"pull_requests": "write"}})
+            self.assertEqual(body, {"permissions": {"checks": "write", "pull_requests": "write"}})
 
     def test_no_credential_reaches_the_sandbox(self):
         self.run_job()
@@ -392,7 +410,7 @@ class AgentReview(unittest.TestCase):
         odd = {"severity": ["x"], "file": None, "line": "7", "title": 3, "description": {}}
         self.answers["security-review"] = "Here it is:\n```json\n" + json.dumps([odd]) + "\n```"
         self.assertFalse(self.run_job())
-        self.assertIn("#### Medium:", self.comment())
+        self.assertIn("#### High:", self.comment())
 
     def test_agent_text_cannot_add_links_mentions_or_html(self):
         for text in (
@@ -451,6 +469,89 @@ class AgentReview(unittest.TestCase):
         self.assertEqual(len(comments), 2)
         self.assertTrue(all("did not finish" in body["body"] for body in comments))
         self.assertEqual(self.deleted(), [])
+
+    def test_only_a_complete_review_without_serious_problems_passes_the_check(self):
+        stranger = [pull(head="stranger/app")]
+        dismissed = {"removed": [{"from": [1], "reason": "Handled."}]}
+        for name, changes, expected in (
+            ("clean", {}, "success"),
+            ("critical", {"answers": {"security-review": [finding(severity="critical")]}}, "failure"),
+            ("high", {"answers": {"security-review": [finding(severity="high")]}}, "failure"),
+            ("medium", {"answers": {"security-review": [finding(severity="medium")]}}, "success"),
+            ("low", {"answers": {"security-review": [finding(severity="low")]}}, "success"),
+            ("unknown", {"answers": {"security-review": [finding(severity="Blocker")]}}, "failure"),
+            (
+                "mild and serious",
+                {"answers": {"security-review": [finding(severity="low"), finding()]}},
+                "failure",
+            ),
+            (
+                "mild but incomplete",
+                {"answers": {"security-review": [finding(severity="low")]}, "broken": ("intent-review",)},
+                "action_required",
+            ),
+            (
+                "mild from outside",
+                {"pulls": stranger, "answers": {"outside-pr-review": [finding(severity="low")]}},
+                "action_required",
+            ),
+            (
+                "dismissed",
+                {"answers": {"security-review": [finding()], "challenge-review": dismissed}},
+                "success",
+            ),
+            ("one reviewer failed", {"broken": ("intent-review",)}, "action_required"),
+            ("all failed", {"broken": AGENTS}, "action_required"),
+            ("cut short", {"diff": "x" * 400_000}, "action_required"),
+            ("outside", {"pulls": stranger}, "action_required"),
+            (
+                "outside problem",
+                {"pulls": stranger, "answers": {"outside-pr-review": [finding()]}},
+                "failure",
+            ),
+        ):
+            with self.subTest(name):
+                self.setUp()
+                for field, value in changes.items():
+                    setattr(self, field, value)
+                self.run_job()
+                self.assertEqual(self.check(), ("abc123", expected))
+
+    def test_the_check_goes_on_the_commit_that_was_reviewed(self):
+        self.pushed = {"head": {"repo": {"full_name": "me/app"}, "ref": "b", "sha": "def456"}}
+        self.answers["security-review"] = [finding()]
+        self.run_job()
+        self.assertEqual(self.check(), ("def456", "failure"))
+        self.assertIn("/blob/def456/", self.comment())
+
+    def test_a_check_that_cannot_be_set_fails_the_job_but_keeps_the_comment(self):
+        self.checks_down = True
+        self.assertTrue(self.run_job())
+        self.assertIn("**No problems found.**", self.comment())
+        self.assertIn("the check was not set", self.log.getvalue())
+
+    def test_only_this_jobs_day_old_sessions_are_cleaned_up(self):
+        now = self.job.time.time()
+        self.pulls = []
+        self.sessions = ["old", "new", "other", "nameless"]
+        self.old = [
+            {"id": "s1", "agent_name": "intent-review", "created_at": now - 25 * 3600},
+            {"id": "s2", "agent_name": "intent-review", "created_at": now - 23 * 3600},
+            {"id": "s3", "agent_name": "nightly-report", "created_at": now - 99 * 3600},
+            {"id": "s4", "agent_name": None, "created_at": now - 99 * 3600},
+        ]
+        self.assertFalse(self.run_job())
+        self.assertEqual(self.deleted(), ["old"])
+
+    def test_a_failed_clean_up_does_not_stop_the_review(self):
+        self.old = [{"id": "s1"}]
+        self.assertTrue(self.run_job())
+        self.assertIn("No problems found", self.comment())
+
+    def test_code_fences_do_not_turn_text_into_a_code_block(self):
+        for text in ("``` ``` ``` ``` Breaks", "` ` ` ` ` ` ` ` Breaks", "``````` ``` `` `` `` x"):
+            with self.subTest(text):
+                self.assertNotRegex(self.job.markdown(text), r"^\s|  ")
 
     def test_label_goes_before_the_review_starts(self):
         self.run_job()

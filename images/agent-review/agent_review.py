@@ -25,7 +25,10 @@ MAX_FINDINGS = 30  # from each reviewer
 NOTE = "_Automated review by AI agents. Check it before relying on it._"
 RETRY = f"Add the `{LABEL}` label again to retry."
 REVIEWERS = ("correctness-review", "security-review", "intent-review")
+CHALLENGER, OUTSIDE = "challenge-review", "outside-pr-review"
+KEEP_FAILED_S = 24 * 60 * 60  # Long enough to read a failed session.
 SEVERITIES = ("critical", "high", "medium", "low")
+BLOCKING = SEVERITIES[:2]  # Anything milder is reported but passes the check.
 # Removes every tool that runs commands, ignores settings files and keeps reads in the checkout.
 RESTRICTED = ["--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk"]
 LOOKS_SECRET = re.compile(
@@ -51,6 +54,7 @@ ACTIVE = re.compile(r"@|#\d|://|www\.|\$|\bGH-\d|\b[0-9a-f]{7,40}\b", re.IGNOREC
 OMNIGENT = os.environ["OMNIGENT_URL"]
 GITHUB = os.environ.get("GITHUB_URL", "https://api.github.com")
 MACHINE_SECRET = os.environ["MACHINE_CLIENT_SECRET"]
+PERMISSIONS = {"checks": "write", "pull_requests": "write"}
 SECRETS = {MACHINE_SECRET}  # Every GitHub token is added once it is made.
 
 
@@ -79,7 +83,7 @@ def github_token():
     claims = {"iss": os.environ["APP_CLIENT_ID"], "iat": now - 60, "exp": now + 300}
     signed = jwt.encode(claims, os.environ["APP_PRIVATE_KEY"], "RS256")
     url = f"{GITHUB}/app/installations/{os.environ['APP_INSTALLATION_ID']}/access_tokens"
-    token = json.loads(call("POST", url, signed, {"permissions": {"pull_requests": "write"}}))["token"]
+    token = json.loads(call("POST", url, signed, {"permissions": PERMISSIONS}))["token"]
     SECRETS.add(token)
     return token
 
@@ -145,11 +149,27 @@ def ask(agent, profile, tools, workspace, prompt):
 
 
 def release(session):
-    """Delete a finished session, which holds a sandbox slot until then. Failed ones are kept."""
+    """Delete a session, which holds a sandbox slot until then, and return whether that worked."""
     try:
         call("DELETE", f"{OMNIGENT}/v1/sessions/{session}", omnigent_token())
     except Exception as error:  # The answer is still good.
         print(f"session {session} was not deleted: {error!r}", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def clean_up():
+    """Delete this job's sessions that failed a day ago and return whether that worked."""
+    url = f"{OMNIGENT}/v1/sessions?visibility=mine&order=asc&limit=1000"
+    try:
+        sessions = json.loads(call("GET", url, omnigent_token()))["data"]
+        # The machine account may run other agents too. Theirs are left alone.
+        ours = [s for s in sessions if s["agent_name"] in (*REVIEWERS, CHALLENGER, OUTSIDE)]
+        old = [s["id"] for s in ours if s["created_at"] < time.time() - KEEP_FAILED_S]
+    except Exception as error:  # Reviews can still go ahead.
+        print(f"old sessions were not listed: {error!r}", file=sys.stderr, flush=True)
+        return False
+    return all([release(session) for session in old])
 
 
 def parse(answer, opening, wanted):
@@ -206,7 +226,8 @@ def read_findings(answer, reviewer):
         line = item.get("line")
         findings.append(
             {
-                "severity": item.get("severity") if item.get("severity") in SEVERITIES else "medium",
+                # An unknown severity must not slip through the check.
+                "severity": item.get("severity") if item.get("severity") in SEVERITIES else "high",
                 "file": clean(item.get("file"), 300),
                 "line": line if type(line) is int and line > 0 else None,
                 "title": clean(item.get("title"), 200),
@@ -252,10 +273,12 @@ def markdown(text):
     pieces = re.sub("``+", " ", text).split("`")
     if len(pieces) % 2 == 0:
         pieces[-2:] = [" ".join(pieces[-2:])]
-    return "".join(
+    text = "".join(
         re.sub(r"\S+", word, piece) if i % 2 == 0 else f"`{piece}`" if piece.strip() else ""
         for i, piece in enumerate(pieces)
     )
+    # Four spaces at the start would make the whole text a code block.
+    return " ".join(text.split())
 
 
 def location(repo, sha, finding):
@@ -267,9 +290,13 @@ def location(repo, sha, finding):
     return f"[`{label}`]({url}{f'#L{line}' if line else ''})"
 
 
+def count_of(kept):
+    return f"{len(kept)} problem{'' if len(kept) == 1 else 's'} found." if kept else "No problems found."
+
+
 def comment(repo, sha, kept, removed, notes, complete=True):
     kept = sorted(kept, key=rank)
-    count = f"{len(kept)} problem{'' if len(kept) == 1 else 's'} found." if kept else "No problems found."
+    count = count_of(kept)
     if not complete:
         count = f"Incomplete review. {count}"
     parts = [NOTE, f"**{count}**", *notes]
@@ -297,15 +324,31 @@ def comment(repo, sha, kept, removed, notes, complete=True):
     return text
 
 
+def set_check(token, repo, sha, conclusion, title, link):
+    """Show the result as a check on the commit and return whether that worked."""
+    output = {"title": title, "summary": f"[Read the review]({link})"}
+    body = {"name": LABEL, "head_sha": sha, "details_url": link, "output": output}
+    try:
+        url = f"{GITHUB}/repos/{repo}/check-runs"
+        call("POST", url, token, body | {"status": "completed", "conclusion": conclusion})
+    except Exception as error:  # The comment is already posted.
+        print(f"{repo} {sha}: the check was not set: {error!r}", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
 def review(token, repo, pull):
     """Review one pull request and return whether every agent finished."""
     number = pull["number"]
     url = f"{GITHUB}/repos/{repo}/pulls/{number}"
+    # Read again, so the check goes on the commit that is reviewed if there was a push meanwhile.
+    pull = json.loads(call("GET", url, token))
     diff = call("GET", url, token, accept="application/vnd.github.diff")
     notes = []
     if len(diff) > MAX_DIFF:
         diff = diff[:MAX_DIFF] + "\n[The diff is longer than this and was cut off here.]"
         notes.append("The diff was too long, so only the start of it was reviewed.")
+    whole = not notes
     change = f"Pull request {repo}#{number}: {pull['title']}\n\n{pull['body'] or ''}\n\n{diff}"
     # A pull request from a branch in the repository comes from someone who can already push to it.
     head = pull["head"]["repo"]
@@ -316,7 +359,7 @@ def review(token, repo, pull):
         place = ("public-repos", "Read,Grep,Glob", f"https://github.com/{repo}#{branch}")
     else:
         place = ("no-github", "", None)
-    agents = REVIEWERS if inside else ("outside-pr-review",)
+    agents = REVIEWERS if inside else (OUTSIDE,)
     print(f"{repo}#{number}: {', '.join(agents)}", flush=True)
 
     def run(agent):
@@ -351,7 +394,7 @@ def review(token, repo, pull):
         numbered = json.dumps([{"number": n, **f} for n, f in enumerate(kept, 1)], indent=1)
         try:
             prompt = f"{VERDICT_FORMAT}\nFindings:\n{numbered}\n\n{change}"
-            session, answer = ask("challenge-review", *place, prompt)
+            session, answer = ask(CHALLENGER, *place, prompt)
             kept, removed = judge(kept, answer)
             release(session)
         except SecretError:
@@ -364,13 +407,26 @@ def review(token, repo, pull):
     text = comment(repo, pull["head"]["sha"], kept, removed, notes, complete)
     if holds_secret(text):
         raise SecretError("the comment held what looks like a secret")
-    call("POST", f"{GITHUB}/repos/{repo}/issues/{number}/comments", token, {"body": text})
-    return complete
+    posted = call("POST", f"{GITHUB}/repos/{repo}/issues/{number}/comments", token, {"body": text})
+    # GitHub lets "neutral" through a required check, so whatever needs a person is "action_required".
+    serious = sum(finding["severity"] in BLOCKING for finding in kept)
+    if serious:
+        result = "failure", f"{count_of(kept)} Critical or high: {serious}."
+    elif not complete:
+        result = "action_required", "The review is incomplete."
+    elif not whole:
+        result = "action_required", "Only part of the change was reviewed."
+    elif not inside:
+        result = "action_required", f"{count_of(kept)} A person must check outside changes."
+    else:
+        result = "success", count_of(kept) + (" None is critical or high." if kept else "")
+    link = json.loads(posted)["html_url"]
+    return set_check(token, repo, pull["head"]["sha"], *result, link) and complete
 
 
 def main():
     """Review what is labelled and return whether any review failed or is incomplete."""
-    failed = False
+    failed = not clean_up()
     for repo, pull in list(labelled(github_token())):
         issue = f"{GITHUB}/repos/{repo}/issues/{pull['number']}"
         # Tokens last an hour, so each review gets its own.
@@ -384,7 +440,10 @@ def main():
             failed = True
             print(f"{repo}#{pull['number']} failed: {error!r}", file=sys.stderr, flush=True)
             text = f"The automated review did not finish. {RETRY}"
-            call("POST", f"{issue}/comments", token, {"body": text})
+            posted = json.loads(call("POST", f"{issue}/comments", token, {"body": text}))
+            # Replaces a pass from an earlier review of the same commit.
+            title = "The review did not finish."
+            set_check(token, repo, pull["head"]["sha"], "action_required", title, posted["html_url"])
     return failed
 
 
