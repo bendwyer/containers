@@ -3,7 +3,7 @@ agent-review
 
 Reviews open pull requests that carry the `agent-review` label. It runs once and exits, so schedule it.
 
-It removes the label and sends the diff to [Omnigent](https://github.com/omnigent-ai/omnigent) sessions. Three reviewers each look for one kind of problem, and a challenger then tries to disprove what they found. The result is posted as a review. Each finding on a line the diff shows gets its own conversation, and the rest are in the summary, with what the challenger dismissed and why. A complete review collapses the job's earlier summaries. Conversations stay open until a person resolves them. The roles follow [Fullsend's review agents](https://github.com/fullsend-ai/agents).
+It removes the label and sends the diff to [Omnigent](https://github.com/omnigent-ai/omnigent) sessions. Three reviewers each look for one kind of problem, and a challenger then tries to disprove what they found. The result is posted as a review. Each finding on a line the diff shows gets its own conversation and a line in the summary. The rest are in the summary in full, with what the challenger dismissed and why. A review that finished and read the whole change collapses the job's earlier summaries. Conversations stay open until a person resolves them. The roles follow [Fullsend's review agents](https://github.com/fullsend-ai/agents).
 
 It also sets an `agent-review` check on the commit:
 

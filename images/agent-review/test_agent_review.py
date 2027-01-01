@@ -38,7 +38,14 @@ ALLOWED = [
     ("GET", r"/om/v1/sessions/s\d+/items\?order=desc&limit=20"),
     ("DELETE", r"/om/v1/sessions/s\d+"),
 ]
-GRAPHQL = (r"query\(.*", r"mutation\(\$id: ID!\) \{\s*minimizeComment\([^{}]*\{[^{}]*\}\) \{[^{}]*\}\s*\}\s*")
+GRAPHQL = (  # Exact apart from spacing.
+    "query($owner: String!, $name: String!, $number: Int!) {"
+    " repository(owner: $owner, name: $name) { pullRequest(number: $number) {"
+    " comments(last: 100) { nodes { id body isMinimized viewerDidAuthor } }"
+    " reviews(last: 100) { nodes { id body isMinimized viewerDidAuthor } } } } }",
+    "mutation($id: ID!) {"
+    " minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { clientMutationId } }",
+)
 GITHUB_TOKEN, OMNIGENT_TOKEN, MACHINE_SECRET = "github-token", "omnigent-token", "machine-secret"
 PULL_URL = "https://github.com/me/app/pull/1"
 COMMENT_URL = PULL_URL + "#issuecomment-1"
@@ -122,7 +129,7 @@ class Fake(BaseHTTPRequestHandler):
             status = 500 if world.comments_down else 422 if refused else 201
         elif path == "/gh/graphql":
             query = json.loads(body)["query"]
-            if not any(re.fullmatch(p, query, re.DOTALL) for p in GRAPHQL):
+            if " ".join(query.split()) not in GRAPHQL:
                 world.problems.append(f"not allowed: {query}")
             nodes = {kind: {"nodes": world.results.get(kind, [])} for kind in ("comments", "reviews")}
             answer = {"data": {"repository": {"pullRequest": nodes}}}
@@ -403,9 +410,15 @@ class AgentReview(unittest.TestCase):
         places = [(c["path"], c["line"], c["side"]) for c in review["comments"]]
         self.assertEqual(places, [("src/app.py", 6, "RIGHT"), ("src/app.py", 7, "RIGHT")])
         self.assertTrue(review["comments"][0]["body"].startswith("**High: Worse** (security)\n\nIt breaks"))
-        self.assertIn("**5 problems found.**\n\nOn the changed lines below: 2.", review["body"])
-        for title, there in (("Changed", 0), ("Worse", 0), ("Elsewhere", 1), ("Whole file", 1), ("Other", 1)):
-            self.assertEqual(review["body"].count(f": {title}"), there, title)
+        url = "https://github.com/me/app/blob/abc123/src/app.py"
+        self.assertIn(
+            "**5 problems found.**\n\nOn the changed lines below:\n\n"
+            f"- High: Worse ([`src/app.py:6`]({url}#L6))\n- Low: Changed ([`src/app.py:7`]({url}#L7))\n\n",
+            review["body"],
+        )
+        for title in ("Changed", "Worse", "Elsewhere", "Whole file", "Other file"):
+            self.assertEqual(review["body"].count(f": {title}"), 1, title)
+        self.assertEqual(review["body"].count("It breaks"), 3)
 
     def test_only_lines_the_diff_shows_count_as_changed(self):
         lines = self.job.lines_in(DIFF)
@@ -445,7 +458,20 @@ class AgentReview(unittest.TestCase):
         }
         self.assertFalse(self.run_job())
         self.assertEqual(self.collapsed(), ["old", "unfinished", "old review"])
-        # A review that did not finish replaces nothing.
+        # Binary files are never reviewed, so they do not make a review less complete than the last.
+        self.requests, self.sessions, self.diff = [], [], "Binary files a/x and b/x differ"
+        self.run_job()
+        self.assertEqual(self.collapsed(), ["old", "unfinished", "old review"])
+        # A review that saw only part of the change, or lost serious problems, replaces nothing.
+        self.requests, self.sessions, self.diff = [], [], "x" * 400_000
+        self.run_job()
+        self.assertEqual(self.collapsed(), [])
+        self.requests, self.sessions, self.diff = [], [], "+ a line"
+        self.answers["security-review"] = [finding()] * 31
+        self.run_job()
+        self.assertEqual(self.collapsed(), [])
+        self.answers = {}
+        # Neither does one that did not finish.
         for broken in (("intent-review",), AGENTS):
             self.requests, self.sessions, self.broken = [], [], broken
             self.run_job()

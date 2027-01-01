@@ -318,9 +318,17 @@ def count_of(kept):
     return f"{len(kept)} problem{'' if len(kept) == 1 else 's'} found." if kept else "No problems found."
 
 
-def describe(repo, sha, finding, on_line=False):
+def heading(finding):
     was = f" (was {finding['was']})" if "was" in finding else ""
-    title = f"{finding['severity'].capitalize()}{was}: {markdown(finding['title'])}"
+    return f"{finding['severity'].capitalize()}{was}: {markdown(finding['title'])}"
+
+
+def listed(repo, sha, findings):
+    return "\n".join(f"- {heading(f)} ({location(repo, sha, f)})" for f in findings)
+
+
+def describe(repo, sha, finding, on_line=False):
+    title = heading(finding)
     if on_line:
         text = f"**{title}** ({finding['reviewer']})"
     else:
@@ -328,10 +336,7 @@ def describe(repo, sha, finding, on_line=False):
     text += f"\n\n{markdown(finding['description'])}\n\n**Fix:** {markdown(finding['remediation'])}"
     # So a wrong merge by the challenger does not hide a separate problem.
     if merged := finding.get("merged"):
-        text += "\n\nMerged with:\n"
-        for f in merged:
-            title = f"{f['severity'].capitalize()}: {markdown(f['title'])}"
-            text += f"\n- {title} ({location(repo, sha, f)})"
+        text += f"\n\nMerged with:\n\n{listed(repo, sha, merged)}"
     return text
 
 
@@ -351,13 +356,13 @@ def summary(repo, sha, kept, removed, notes, complete=True, on_lines=()):
         count = f"Incomplete review. {count}"
     parts = [NOTE, f"**{count}**", *notes]
     if on_lines:
-        parts.append(f"On the changed lines below: {len(on_lines)}.")
+        # Named here too, because the author of a pull request can fold its conversations away.
+        parts.append(f"On the changed lines below:\n\n{listed(repo, sha, on_lines)}")
     parts += [describe(repo, sha, f) for f in sorted(kept, key=rank) if f not in on_lines]
     if removed:
         parts.append(f"<details><summary>Dismissed by the challenger ({len(removed)})</summary>")
         for finding in removed:
-            title = f"{finding['severity'].capitalize()}: {markdown(finding['title'])}"
-            parts.append(f"- **{title}**: {markdown(finding['reason'])}")
+            parts.append(f"- **{heading(finding)}**: {markdown(finding['reason'])}")
         parts.append("</details>")
     return fit(parts)
 
@@ -448,13 +453,13 @@ def review(token, repo, pull, check):
     if (now["head"]["sha"], now["base"]["ref"]) != (pull["head"]["sha"], pull["base"]["ref"]):
         raise ReviewError("the pull request changed while its diff was read")
     shown = lines_in(diff)
-    notes, gap = [], None
+    notes, gap, partial = [], None, False
     if BINARY.search(diff):
         gap = "Binary files were not reviewed."
         notes.append("The change has binary files, which were not reviewed.")
     if len(diff) > MAX_DIFF:
         diff = diff[:MAX_DIFF] + "\n[The diff is longer than this and was cut off here.]"
-        gap = "Only part of the change was reviewed."
+        gap, partial = "Only part of the change was reviewed.", True
         notes.append("The diff was too long, so only the start of it was reviewed.")
     change = f"Pull request {repo}#{number}: {pull['title']}\n\n{pull['body'] or ''}\n\n{diff}"
     # A pull request from a branch in the repository comes from someone who can already push to it.
@@ -495,7 +500,7 @@ def review(token, repo, pull, check):
             worst = f"Only the {MAX_FINDINGS} worst are used."
             notes.append(f"The {name} reviewer found {total} problems. {worst}")
             if found[MAX_FINDINGS]["severity"] in BLOCKING:  # They are sorted, worst first.
-                gap = "Some critical or high problems were left out."
+                gap, partial = "Some critical or high problems were left out.", True
     kept, removed = [finding for found in results for finding in (found or [])[:MAX_FINDINGS]], []
 
     # Outside text never reaches an agent that has tools, so those findings go unchallenged.
@@ -534,7 +539,7 @@ def review(token, repo, pull, check):
     else:
         result = "success", count_of(kept) + (" None is critical or high." if kept else "")
     checked = finish_check(token, repo, check, *result, posted["html_url"])
-    if complete:  # An incomplete review does not replace an earlier one.
+    if complete and not partial:  # Otherwise it does not replace an earlier one.
         collapse_older(token, repo, number, posted["node_id"])
     return checked and complete
 
