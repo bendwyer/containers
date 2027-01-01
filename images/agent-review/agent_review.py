@@ -25,7 +25,12 @@ MAX_FINDINGS = 30  # from each reviewer
 NOTE = "_Automated review by AI agents. Check it before relying on it._"
 RETRY = f"Add the `{LABEL}` label again to retry."
 REVIEWERS = ("correctness-review", "security-review", "intent-review")
+CHALLENGER, OUTSIDE = "challenge-review", "outside-pr-review"
+KEEP_FAILED_S = 24 * 60 * 60  # Long enough to read a failed session.
 SEVERITIES = ("critical", "high", "medium", "low")
+# How Git shows a file it has no text for. Lines of a file start with a space, plus or minus.
+BINARY = re.compile(r"^(Binary files .* differ|GIT binary patch)\r?$", re.MULTILINE)
+BLOCKING = SEVERITIES[:2]  # Anything milder is reported but passes the check.
 # Removes every tool that runs commands, ignores settings files and keeps reads in the checkout.
 RESTRICTED = ["--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk"]
 LOOKS_SECRET = re.compile(
@@ -51,6 +56,7 @@ ACTIVE = re.compile(r"@|#\d|://|www\.|\$|\bGH-\d|\b[0-9a-f]{7,40}\b", re.IGNOREC
 OMNIGENT = os.environ["OMNIGENT_URL"]
 GITHUB = os.environ.get("GITHUB_URL", "https://api.github.com")
 MACHINE_SECRET = os.environ["MACHINE_CLIENT_SECRET"]
+PERMISSIONS = {"checks": "write", "pull_requests": "write"}
 SECRETS = {MACHINE_SECRET}  # Every GitHub token is added once it is made.
 
 
@@ -79,7 +85,7 @@ def github_token():
     claims = {"iss": os.environ["APP_CLIENT_ID"], "iat": now - 60, "exp": now + 300}
     signed = jwt.encode(claims, os.environ["APP_PRIVATE_KEY"], "RS256")
     url = f"{GITHUB}/app/installations/{os.environ['APP_INSTALLATION_ID']}/access_tokens"
-    token = json.loads(call("POST", url, signed, {"permissions": {"pull_requests": "write"}}))["token"]
+    token = json.loads(call("POST", url, signed, {"permissions": PERMISSIONS}))["token"]
     SECRETS.add(token)
     return token
 
@@ -145,11 +151,27 @@ def ask(agent, profile, tools, workspace, prompt):
 
 
 def release(session):
-    """Delete a finished session, which holds a sandbox slot until then. Failed ones are kept."""
+    """Delete a session, which holds a sandbox slot until then, and return whether that worked."""
     try:
         call("DELETE", f"{OMNIGENT}/v1/sessions/{session}", omnigent_token())
     except Exception as error:  # The answer is still good.
         print(f"session {session} was not deleted: {error!r}", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def clean_up():
+    """Delete this job's sessions that failed a day ago and return whether that worked."""
+    url = f"{OMNIGENT}/v1/sessions?visibility=mine&order=asc&limit=1000"
+    try:
+        sessions = json.loads(call("GET", url, omnigent_token()))["data"]
+        # The machine account may run other agents too. Theirs are left alone.
+        ours = [s for s in sessions if s["agent_name"] in (*REVIEWERS, CHALLENGER, OUTSIDE)]
+        old = [s["id"] for s in ours if s["created_at"] < time.time() - KEEP_FAILED_S]
+    except Exception as error:  # Reviews can still go ahead.
+        print(f"old sessions were not listed: {error!r}", file=sys.stderr, flush=True)
+        return False
+    return all([release(session) for session in old])
 
 
 def parse(answer, opening, wanted):
@@ -206,7 +228,8 @@ def read_findings(answer, reviewer):
         line = item.get("line")
         findings.append(
             {
-                "severity": item.get("severity") if item.get("severity") in SEVERITIES else "medium",
+                # An unknown severity must not slip through the check.
+                "severity": item.get("severity") if item.get("severity") in SEVERITIES else "high",
                 "file": clean(item.get("file"), 300),
                 "line": line if type(line) is int and line > 0 else None,
                 "title": clean(item.get("title"), 200),
@@ -231,11 +254,15 @@ def judge(findings, answer):
     for entry in verdict.get("kept", []):
         if same := sorted(take(entry), key=rank):
             severity = entry.get("severity")
-            best = same[0] | ({"severity": severity} if severity in SEVERITIES else {})
+            best = same[0]
+            if severity in SEVERITIES and severity != best["severity"]:
+                best = best | {"severity": severity, "was": best["severity"]}
             reviewers = dict.fromkeys(f["reviewer"] for f in same)
             kept.append(best | {"reviewer": ", ".join(reviewers), "merged": same[1:]})
     for entry in verdict.get("removed", []):
-        removed += [f | {"reason": clean(entry.get("reason"), 1000)} for f in take(entry)]
+        # Without a reason the finding stays.
+        if reason := clean(entry.get("reason"), 1000):
+            removed += [f | {"reason": reason} for f in take(entry)]
     return [*kept, *left.values()], removed
 
 
@@ -252,10 +279,12 @@ def markdown(text):
     pieces = re.sub("``+", " ", text).split("`")
     if len(pieces) % 2 == 0:
         pieces[-2:] = [" ".join(pieces[-2:])]
-    return "".join(
+    text = "".join(
         re.sub(r"\S+", word, piece) if i % 2 == 0 else f"`{piece}`" if piece.strip() else ""
         for i, piece in enumerate(pieces)
     )
+    # Four spaces at the start would make the whole text a code block.
+    return " ".join(text.split())
 
 
 def location(repo, sha, finding):
@@ -267,26 +296,35 @@ def location(repo, sha, finding):
     return f"[`{label}`]({url}{f'#L{line}' if line else ''})"
 
 
+def count_of(kept):
+    return f"{len(kept)} problem{'' if len(kept) == 1 else 's'} found." if kept else "No problems found."
+
+
 def comment(repo, sha, kept, removed, notes, complete=True):
     kept = sorted(kept, key=rank)
-    count = f"{len(kept)} problem{'' if len(kept) == 1 else 's'} found." if kept else "No problems found."
+    count = count_of(kept)
     if not complete:
         count = f"Incomplete review. {count}"
     parts = [NOTE, f"**{count}**", *notes]
     for finding in kept:
+        was = f" (was {finding['was']})" if "was" in finding else ""
         parts.append(
-            f"#### {finding['severity'].capitalize()}: {markdown(finding['title'])}\n\n"
+            f"#### {finding['severity'].capitalize()}{was}: {markdown(finding['title'])}\n\n"
             f"{location(repo, sha, finding)} ({finding['reviewer']})\n\n"
             f"{markdown(finding['description'])}\n\n**Fix:** {markdown(finding['remediation'])}"
         )
         # So a wrong merge by the challenger does not hide a separate problem.
         if merged := finding.get("merged"):
-            lines = [f"- {markdown(f['title'])} ({location(repo, sha, f)})" for f in merged]
+            lines = [
+                f"- {f['severity'].capitalize()}: {markdown(f['title'])} ({location(repo, sha, f)})"
+                for f in merged
+            ]
             parts[-1] += "\n\nMerged with:\n\n" + "\n".join(lines)
     if removed:
         parts.append(f"<details><summary>Dismissed by the challenger ({len(removed)})</summary>")
         for finding in removed:
-            parts.append(f"- **{markdown(finding['title'])}**: {markdown(finding['reason'])}")
+            title = f"{finding['severity'].capitalize()}: {markdown(finding['title'])}"
+            parts.append(f"- **{title}**: {markdown(finding['reason'])}")
         parts.append("</details>")
     text, cut = "", "\n\nThe rest was cut off to fit in a comment."
     for part in parts:
@@ -297,14 +335,39 @@ def comment(repo, sha, kept, removed, notes, complete=True):
     return text
 
 
-def review(token, repo, pull):
+def start_check(token, repo, sha):
+    """Show on the commit that a review is running, which also replaces an earlier pass."""
+    body = {"name": LABEL, "head_sha": sha, "status": "in_progress"}
+    return json.loads(call("POST", f"{GITHUB}/repos/{repo}/check-runs", token, body))["id"]
+
+
+def finish_check(token, repo, check, conclusion, title, link):
+    """Show the result on the check and return whether that worked. Until then it is not a pass."""
+    output = {"title": title, "summary": f"[Read the review]({link})"}
+    body = {"status": "completed", "conclusion": conclusion, "details_url": link, "output": output}
+    try:
+        call("PATCH", f"{GITHUB}/repos/{repo}/check-runs/{check}", token, body)
+    except Exception as error:  # The comment may already be posted.
+        print(f"{repo} check {check} was not finished: {error!r}", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def review(token, repo, pull, check):
     """Review one pull request and return whether every agent finished."""
     number = pull["number"]
     url = f"{GITHUB}/repos/{repo}/pulls/{number}"
     diff = call("GET", url, token, accept="application/vnd.github.diff")
-    notes = []
+    now = json.loads(call("GET", url, token))
+    if (now["head"]["sha"], now["base"]["ref"]) != (pull["head"]["sha"], pull["base"]["ref"]):
+        raise ReviewError("the pull request changed while its diff was read")
+    notes, gap = [], None
+    if BINARY.search(diff):
+        gap = "Binary files were not reviewed."
+        notes.append("The change has binary files, which were not reviewed.")
     if len(diff) > MAX_DIFF:
         diff = diff[:MAX_DIFF] + "\n[The diff is longer than this and was cut off here.]"
+        gap = "Only part of the change was reviewed."
         notes.append("The diff was too long, so only the start of it was reviewed.")
     change = f"Pull request {repo}#{number}: {pull['title']}\n\n{pull['body'] or ''}\n\n{diff}"
     # A pull request from a branch in the repository comes from someone who can already push to it.
@@ -316,7 +379,7 @@ def review(token, repo, pull):
         place = ("public-repos", "Read,Grep,Glob", f"https://github.com/{repo}#{branch}")
     else:
         place = ("no-github", "", None)
-    agents = REVIEWERS if inside else ("outside-pr-review",)
+    agents = REVIEWERS if inside else (OUTSIDE,)
     print(f"{repo}#{number}: {', '.join(agents)}", flush=True)
 
     def run(agent):
@@ -344,6 +407,8 @@ def review(token, repo, pull):
             total = len(found)
             worst = f"Only the {MAX_FINDINGS} worst are used."
             notes.append(f"The {name} reviewer found {total} problems. {worst}")
+            if found[MAX_FINDINGS]["severity"] in BLOCKING:  # They are sorted, worst first.
+                gap = "Some critical or high problems were left out."
     kept, removed = [finding for found in results for finding in (found or [])[:MAX_FINDINGS]], []
 
     # Outside text never reaches an agent that has tools, so those findings go unchallenged.
@@ -351,7 +416,7 @@ def review(token, repo, pull):
         numbered = json.dumps([{"number": n, **f} for n, f in enumerate(kept, 1)], indent=1)
         try:
             prompt = f"{VERDICT_FORMAT}\nFindings:\n{numbered}\n\n{change}"
-            session, answer = ask("challenge-review", *place, prompt)
+            session, answer = ask(CHALLENGER, *place, prompt)
             kept, removed = judge(kept, answer)
             release(session)
         except SecretError:
@@ -364,27 +429,52 @@ def review(token, repo, pull):
     text = comment(repo, pull["head"]["sha"], kept, removed, notes, complete)
     if holds_secret(text):
         raise SecretError("the comment held what looks like a secret")
-    call("POST", f"{GITHUB}/repos/{repo}/issues/{number}/comments", token, {"body": text})
-    return complete
+    posted = call("POST", f"{GITHUB}/repos/{repo}/issues/{number}/comments", token, {"body": text})
+    # GitHub lets "neutral" through a required check, so whatever needs a person is "action_required".
+    serious = sum(finding["severity"] in BLOCKING for finding in kept)
+    if serious:
+        result = "failure", f"{count_of(kept)} Critical or high: {serious}."
+    elif not complete:
+        result = "action_required", "The review is incomplete."
+    elif gap:
+        result = "action_required", gap
+    elif not inside:
+        result = "action_required", f"{count_of(kept)} A person must check outside changes."
+    else:
+        result = "success", count_of(kept) + (" None is critical or high." if kept else "")
+    link = json.loads(posted)["html_url"]
+    return finish_check(token, repo, check, *result, link) and complete
 
 
 def main():
     """Review what is labelled and return whether any review failed or is incomplete."""
-    failed = False
+    failed = not clean_up()
     for repo, pull in list(labelled(github_token())):
-        issue = f"{GITHUB}/repos/{repo}/issues/{pull['number']}"
+        number = pull["number"]
+        issue = f"{GITHUB}/repos/{repo}/issues/{number}"
         # Tokens last an hour, so each review gets its own.
         token = github_token()
         # Removed first, so a review that fails is not started again every few minutes.
         call("DELETE", f"{issue}/labels/{LABEL}", token)
+        check = None
         try:
-            if not review(token, repo, pull):
+            # Read again, because there may have been a push since the list was made.
+            pull = json.loads(call("GET", f"{GITHUB}/repos/{repo}/pulls/{number}", token))
+            check = start_check(token, repo, pull["head"]["sha"])
+            if not review(token, repo, pull, check):
                 failed = True  # So a missing agent shows as a failed job, not only in comments.
         except Exception as error:  # One bad review must not stop the others.
             failed = True
-            print(f"{repo}#{pull['number']} failed: {error!r}", file=sys.stderr, flush=True)
-            text = f"The automated review did not finish. {RETRY}"
-            call("POST", f"{issue}/comments", token, {"body": text})
+            print(f"{repo}#{number} failed: {error!r}", file=sys.stderr, flush=True)
+            link = f"https://github.com/{repo}/pull/{number}"
+            try:
+                text = f"The automated review did not finish. {RETRY}"
+                link = json.loads(call("POST", f"{issue}/comments", token, {"body": text}))["html_url"]
+            except Exception as error:  # The check still has to be finished.
+                print(f"{repo}#{number}: no comment: {error!r}", file=sys.stderr, flush=True)
+            if check is not None:
+                title = "The review did not finish."
+                finish_check(token, repo, check, "action_required", title, link)
     return failed
 
 
