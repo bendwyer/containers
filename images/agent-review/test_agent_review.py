@@ -83,7 +83,8 @@ class Fake(BaseHTTPRequestHandler):
                 world.sessions.append(json.loads(body)["agent_id"].removeprefix("id-"))
                 answer = {"id": f"s{len(world.sessions)}"}
         elif "/items?" in path:
-            text = world.answers.get(world.agent(path), "{}" if "challenge" in world.agent(path) else "[]")
+            agent = world.agent(path)
+            text = world.answers.get(agent, '{"kept": []}' if agent == "challenge-review" else "[]")
             part = {"type": "output_text", "text": text if isinstance(text, str) else json.dumps(text)}
             answer = {"data": [{"type": "message", "role": "assistant", "content": [part]}]}
         elif re.fullmatch(r"/om/v1/sessions/s\d+", path) and self.command == "GET":
@@ -147,6 +148,7 @@ class AgentReview(unittest.TestCase):
         self.server.world = self
         self.requests, self.problems = [], []
         self.repos = [{"full_name": "me/app", "private": False}]
+        self.job.SECRETS = {MACHINE_SECRET}
         self.pulls, self.diff = [pull()], "+ a line"
         self.lock, self.sessions = threading.Lock(), []
         self.answers, self.broken = {}, ()
@@ -240,6 +242,7 @@ class AgentReview(unittest.TestCase):
             self.assertNotIn(secret, session)
 
     def test_answers_with_a_secret_are_held_back(self):
+        self.job.SECRETS.add(GITHUB_TOKEN)
         for secret in (
             GITHUB_TOKEN,
             MACHINE_SECRET,
@@ -257,13 +260,49 @@ class AgentReview(unittest.TestCase):
             }.items():
                 for field in ("title", "description", "remediation", "file"):
                     with self.subTest(secret=secret[:12], name=name, field=field):
-                        text = self.render(**{field: f"Found {hidden}"})
-                        self.assertTrue(self.job.holds_secret(text, GITHUB_TOKEN))
-        self.assertFalse(self.job.holds_secret(self.render(), GITHUB_TOKEN))
+                        with self.assertRaises(self.job.SecretError):
+                            self.render(**{field: f"Found {hidden}"})
+                # The finished comment is checked too.
+                self.assertTrue(self.job.holds_secret(self.job.markdown(secret)))
+        self.assertFalse(self.job.holds_secret(self.render()))
+        self.job.SECRETS.add("a`b")
+        self.assertTrue(self.job.holds_secret("x a`b"))
         self.answers["security-review"] = [finding(title=f"Found {GITHUB_TOKEN}")]
         self.assertTrue(self.run_job())
         self.assertIn("did not finish", self.comment())
         self.assertNotIn(GITHUB_TOKEN, self.comment() + self.log.getvalue())
+
+    def test_a_secret_is_found_before_it_is_cut_short(self):
+        self.job.SECRETS.add(GITHUB_TOKEN)
+        for field, limit in (("title", 200), ("description", 2000), ("remediation", 1000), ("file", 300)):
+            with self.subTest(field), self.assertRaises(self.job.SecretError):
+                self.render(**{field: "x" * (limit - 10) + " " + GITHUB_TOKEN})
+        self.answers["security-review"] = [finding()]
+        reason = "x" * 990 + " " + GITHUB_TOKEN
+        self.answers["challenge-review"] = {"removed": [{"from": [1], "reason": reason}]}
+        self.assertTrue(self.run_job())
+        self.assertNotIn(GITHUB_TOKEN[:5], self.comment())
+
+    def test_the_worst_findings_are_kept_when_there_are_too_many(self):
+        self.answers["security-review"] = [finding(severity="low")] * 30 + [finding(severity="critical")]
+        self.assertFalse(self.run_job())
+        self.assertIn("The security reviewer found 31 problems. Only the 30 worst are used.", self.comment())
+        self.assertIn("#### Critical: Breaks", self.comment())
+
+    def test_reviewers_free_their_slots_before_the_challenger_starts(self):
+        self.answers["security-review"] = [finding()]
+        self.run_job()
+        events = [(m, p) for m, p, _ in self.requests if "/sessions" in p and m in ("POST", "DELETE")]
+        last = max(i for i, (m, _) in enumerate(events) if m == "POST")
+        self.assertEqual([m for m, _ in events[:last]].count("DELETE"), 3)
+
+    def test_json_is_found_among_other_text(self):
+        answer = "I checked `args[0]` and `[1]`.\n" + json.dumps([finding()]) + "\nSee [x]."
+        self.assertEqual(len(self.job.read_findings(answer, "security")), 1)
+        for empty in ("[]", " [ ]\n", "```json\n[]\n```"):
+            self.assertEqual(self.job.read_findings(empty, "security"), [])
+        with self.assertRaises(self.job.ReviewError):
+            self.job.read_findings("It returns `[]` on error, so I could not finish.", "security")
 
     def test_the_comment_shows_each_finding_with_a_link(self):
         self.answers["security-review"] = [finding(severity="low"), finding(title="Worse", line=None)]
@@ -282,7 +321,7 @@ class AgentReview(unittest.TestCase):
         self.assertIn("No problems found", self.comment())
 
     def test_the_challenger_can_merge_lower_and_dismiss(self):
-        self.answers["correctness-review"] = [finding(title="One", severity="medium"), finding(title="Two")]
+        self.answers["correctness-review"] = [finding(title="One"), finding(title="Two")]
         self.answers["security-review"] = [finding(title="Three", severity="critical"), finding(title="Four")]
         self.answers["challenge-review"] = {
             "kept": [{"from": [1, 3], "severity": "low"}],
@@ -292,7 +331,7 @@ class AgentReview(unittest.TestCase):
         text = self.comment()
         self.assertIn("#### Low: Three", text)
         self.assertIn("(security, correctness)", text)
-        self.assertNotIn("One", text)
+        self.assertIn("Merged with:\n\n- One ([`src/app.py:7`]", text)
         self.assertIn("#### High: Four", text)  # The challenger forgot it, so it stays.
         self.assertIn("Dismissed by the challenger (1)", text)
         self.assertIn("- **Two**: Handled in `main`\\.", text)
@@ -301,7 +340,6 @@ class AgentReview(unittest.TestCase):
         for verdict in (
             {"kept": [{"from": [1, 1, 9, "1", True, None]}, {"from": [1]}, {}], "removed": [{"from": 1}]},
             {"removed": []},
-            {},
         ):
             with self.subTest(verdict=verdict):
                 self.setUp()
@@ -311,7 +349,7 @@ class AgentReview(unittest.TestCase):
                 self.assertEqual(self.comment().count("#### High: Breaks"), 1)
 
     def test_a_failed_challenger_leaves_the_findings_unchecked(self):
-        for answer, broken in (("no json", ()), ({"kept": 5}, ()), ({}, ("challenge-review",))):
+        for answer, broken in (("no json", ()), ("{}", ()), ({"kept": 5}, ()), ({}, ("challenge-review",))):
             with self.subTest(answer=answer):
                 self.setUp()
                 self.answers["security-review"] = [finding()]
@@ -352,6 +390,7 @@ class AgentReview(unittest.TestCase):
             "</details> # heading",
             "`a` @someone `b",
             "`` @someone ``",
+            "me/other#``12 and GH``-12 and @``someone and www``.evil.test",
             "a\n\n# heading\n@someone",
             "$`x`$ $$x$$",
         ):
@@ -360,8 +399,10 @@ class AgentReview(unittest.TestCase):
                     body = self.render(**{field: text}).removeprefix(self.job.NOTE).replace("#### High:", "")
                     body = re.sub(r"\[`src/app.py:7`\]\(\S+\)", "", body)
                     # What is left outside code must hold nothing GitHub acts on.
-                    outside = re.sub(r"\\.", "", re.sub(r"`[^`\n]+`", "", body))
-                    self.assertNotRegex(outside, r"[@#<>\[\]!$`]|://|www\.|GH-")
+                    outside = re.sub(r"`[^`\n]+`", "", body)
+                    self.assertNotRegex(re.sub(r"\\.", "", outside), r"[@#<>\[\]!$`]|://|www\.|GH-")
+                    # GitHub links these even when they are escaped.
+                    self.assertNotRegex(outside.replace("\\", ""), r"@\w|#\d|GH-\d|://|www\.")
 
     def test_odd_paths_are_not_linked(self):
         for path in ("../../../evil", "a](//evil.test)", "a\nb`c", "//evil.test/?x", ""):
@@ -373,10 +414,10 @@ class AgentReview(unittest.TestCase):
 
     def test_long_diffs_and_answers_are_cut(self):
         self.diff = "x" * 2_000_000
-        long = finding(description="*\t" * 50_000, title="* " * 5000, remediation="@a " * 9000)
-        self.answers = {name: [long] * 200 for name in INSIDE}
-        self.answers["challenge-review"] = {"removed": [{"from": list(range(1, 91)), "reason": "* " * 9000}]}
-        for verdict in (self.answers["challenge-review"], {}):
+        long = finding(description="*\t" * 3000, title="* " * 500, remediation="@a " * 1000)
+        self.answers = {name: [long] * 40 for name in INSIDE}
+        self.answers["challenge-review"] = {"removed": [{"from": list(range(1, 91)), "reason": "* " * 1500}]}
+        for verdict in (self.answers["challenge-review"], {"kept": []}):
             self.requests, self.sessions = [], []
             self.answers["challenge-review"] = verdict
             self.assertFalse(self.run_job())

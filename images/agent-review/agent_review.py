@@ -50,10 +50,15 @@ ACTIVE = re.compile(r"@|#\d|://|www\.|\$|\bGH-\d|\b[0-9a-f]{7,40}\b", re.IGNOREC
 OMNIGENT = os.environ["OMNIGENT_URL"]
 GITHUB = os.environ.get("GITHUB_URL", "https://api.github.com")
 MACHINE_SECRET = os.environ["MACHINE_CLIENT_SECRET"]
+SECRETS = {MACHINE_SECRET}  # Every GitHub token is added once it is made.
 
 
 class ReviewError(Exception):
     pass
+
+
+class SecretError(ReviewError):
+    """Stops the whole review, where another error only loses one agent's answer."""
 
 
 def call(method, url, token=None, body=None, form=None, accept="application/json"):
@@ -73,7 +78,9 @@ def github_token():
     claims = {"iss": os.environ["APP_CLIENT_ID"], "iat": now - 60, "exp": now + 300}
     signed = jwt.encode(claims, os.environ["APP_PRIVATE_KEY"], "RS256")
     url = f"{GITHUB}/app/installations/{os.environ['APP_INSTALLATION_ID']}/access_tokens"
-    return json.loads(call("POST", url, signed, {"permissions": {"pull_requests": "write"}}))["token"]
+    token = json.loads(call("POST", url, signed, {"permissions": {"pull_requests": "write"}}))["token"]
+    SECRETS.add(token)
+    return token
 
 
 def omnigent_token():
@@ -136,27 +143,61 @@ def ask(agent, profile, tools, workspace, prompt):
     raise ReviewError(f"session {session} gave no answer in time")
 
 
-def parse(answer, opening, closing):
-    """Return the JSON in an answer, ignoring any text around it."""
+def release(session):
+    """Delete a finished session, which holds a sandbox slot until then. Failed ones are kept."""
     try:
-        return json.loads(answer[answer.index(opening) : answer.rindex(closing) + 1])
-    except ValueError as error:
-        raise ReviewError("an answer was not the JSON it was asked for") from error
+        call("DELETE", f"{OMNIGENT}/v1/sessions/{session}", omnigent_token())
+    except OSError as error:  # The answer is still good.
+        print(f"session {session} was not deleted: {error!r}", file=sys.stderr, flush=True)
+
+
+def parse(answer, opening, wanted):
+    """Return the first JSON in an answer that is what was asked for, ignoring any text around it."""
+    decoder = json.JSONDecoder()
+    for start in re.finditer(re.escape(opening), answer):
+        try:
+            value, _ = decoder.raw_decode(answer, start.start())
+        except ValueError:
+            continue
+        if wanted(value):
+            return value
+    raise ReviewError("an answer was not the JSON it was asked for")
+
+
+def is_findings(value):
+    return bool(value) and all(isinstance(item, dict) and "title" in item for item in value)
+
+
+def holds_secret(text):
+    """Look for a secret, ignoring the characters that formatting adds."""
+
+    def bare(value):
+        return re.sub(r"[\\`]", "", value)
+
+    return bool(LOOKS_SECRET.search(bare(text))) or any(bare(s) in bare(text) for s in SECRETS)
 
 
 def clean(value, limit):
     """Return a value as one line of visible text."""
-    text = value[: limit * 4] if isinstance(value, str) else ""
+    text = value if isinstance(value, str) else ""
     text = "".join(c for c in text if c.isspace() or unicodedata.category(c) not in ("Cc", "Cf"))
     text = " ".join(text.split())
+    # Checked before a cut or formatting could leave too little of a secret to recognise.
+    if holds_secret(text):
+        raise SecretError("an answer held what looks like a secret")
     return text if len(text) <= limit else text[:limit] + "..."
 
 
+def rank(finding):
+    return SEVERITIES.index(finding["severity"])
+
+
 def read_findings(answer, reviewer):
+    # An empty list counts only on its own. In a sentence it says nothing about the result.
+    if re.fullmatch(r"\s*(?:```(?:json)?)?\s*\[\s*\]\s*(?:```)?\s*", answer):
+        return []
     findings = []
-    for item in parse(answer, "[", "]")[:MAX_FINDINGS]:
-        if not isinstance(item, dict):
-            raise ReviewError("a finding was not an object")
+    for item in parse(answer, "[", is_findings):
         line = item.get("line")
         findings.append(
             {
@@ -169,12 +210,12 @@ def read_findings(answer, reviewer):
                 "reviewer": reviewer,
             }
         )
-    return findings
+    return sorted(findings, key=rank)
 
 
 def judge(findings, answer):
     """Apply the challenger's answer. A finding it forgot, or used twice, is kept as it was."""
-    verdict = parse(answer, "{", "}")
+    verdict = parse(answer, "{", lambda value: "kept" in value or "removed" in value)
     left = dict(enumerate(findings, 1))
 
     def take(entry):
@@ -183,11 +224,11 @@ def judge(findings, answer):
 
     kept, removed = [], []
     for entry in verdict.get("kept", []):
-        if same := sorted(take(entry), key=lambda f: SEVERITIES.index(f["severity"])):
+        if same := sorted(take(entry), key=rank):
             severity = entry.get("severity")
             best = same[0] | ({"severity": severity} if severity in SEVERITIES else {})
             reviewers = dict.fromkeys(f["reviewer"] for f in same)
-            kept.append(best | {"reviewer": ", ".join(reviewers)})
+            kept.append(best | {"reviewer": ", ".join(reviewers), "merged": same[1:]})
     for entry in verdict.get("removed", []):
         removed += [f | {"reason": clean(entry.get("reason"), 1000)} for f in take(entry)]
     return [*kept, *left.values()], removed
@@ -201,8 +242,9 @@ def markdown(text):
             return f"`{match.group()}`"
         return re.sub(r"([!-/:-@\[-`{-~])", r"\\\1", match.group())
 
+    # Several backticks in a row could hide a link from the check on each word.
     # An odd backtick has no partner, so the text after it is prose.
-    pieces = text.split("`")
+    pieces = re.sub("``+", " ", text).split("`")
     if len(pieces) % 2 == 0:
         pieces[-2:] = [" ".join(pieces[-2:])]
     return "".join(
@@ -221,7 +263,7 @@ def location(repo, sha, finding):
 
 
 def comment(repo, sha, kept, removed, notes):
-    kept = sorted(kept, key=lambda f: SEVERITIES.index(f["severity"]))
+    kept = sorted(kept, key=rank)
     count = f"{len(kept)} problem{'' if len(kept) == 1 else 's'} found." if kept else "No problems found."
     parts = [NOTE, f"**{count}**", *notes]
     for finding in kept:
@@ -230,6 +272,10 @@ def comment(repo, sha, kept, removed, notes):
             f"{location(repo, sha, finding)} ({finding['reviewer']})\n\n"
             f"{markdown(finding['description'])}\n\n**Fix:** {markdown(finding['remediation'])}"
         )
+        # So a wrong merge by the challenger does not hide a separate problem.
+        if merged := finding.get("merged"):
+            lines = [f"- {markdown(f['title'])} ({location(repo, sha, f)})" for f in merged]
+            parts[-1] += "\n\nMerged with:\n\n" + "\n".join(lines)
     if removed:
         parts.append(f"<details><summary>Dismissed by the challenger ({len(removed)})</summary>")
         for finding in removed:
@@ -242,12 +288,6 @@ def comment(repo, sha, kept, removed, notes):
             return text + "\n\n</details>" + cut
         text += ("\n\n" if text else "") + part
     return text
-
-
-def holds_secret(text, token):
-    """Check a finished comment, ignoring the characters that formatting added."""
-    shown = re.sub(r"[\\`]", "", text)
-    return LOOKS_SECRET.search(shown) or any(secret in shown for secret in (MACHINE_SECRET, token))
 
 
 def review(token, repo, pull):
@@ -271,16 +311,16 @@ def review(token, repo, pull):
     agents = REVIEWERS if inside else ("outside-pr-review",)
     print(f"{repo}#{number}: {', '.join(agents)}", flush=True)
 
-    done = []
-
     def run(agent):
         try:
             session, answer = ask(agent, *place, f"{FINDINGS_FORMAT}\n{change}")
             found = read_findings(answer, agent.removesuffix("-review"))
+            release(session)
+        except SecretError:
+            raise
         except Exception as error:  # The other reviewers' findings are still worth posting.
             print(f"{agent} failed: {error!r}", file=sys.stderr, flush=True)
             return None
-        done.append(session)
         return found
 
     with ThreadPoolExecutor() as pool:
@@ -290,7 +330,12 @@ def review(token, repo, pull):
     for agent, found in zip(agents, results):
         if found is None:
             notes.append(f"The {agent.removesuffix('-review')} reviewer did not finish.")
-    kept, removed = [finding for found in results for finding in found or []], []
+        elif len(found) > MAX_FINDINGS:
+            name = agent.removesuffix("-review")
+            total = len(found)
+            worst = f"Only the {MAX_FINDINGS} worst are used."
+            notes.append(f"The {name} reviewer found {total} problems. {worst}")
+    kept, removed = [finding for found in results for finding in (found or [])[:MAX_FINDINGS]], []
 
     # Outside text never reaches an agent that has tools, so those findings go unchallenged.
     if kept and inside:
@@ -299,18 +344,17 @@ def review(token, repo, pull):
             prompt = f"{VERDICT_FORMAT}\nFindings:\n{numbered}\n\n{change}"
             session, answer = ask("challenge-review", *place, prompt)
             kept, removed = judge(kept, answer)
-            done.append(session)
+            release(session)
+        except SecretError:
+            raise
         except Exception as error:
             print(f"challenge-review failed: {error!r}", file=sys.stderr, flush=True)
             notes.append("The challenger did not finish, so these findings are unchecked.")
 
     text = comment(repo, pull["head"]["sha"], kept, removed, notes)
-    if holds_secret(text, token):
-        raise ReviewError("an answer held what looks like a secret")
+    if holds_secret(text):
+        raise SecretError("the comment held what looks like a secret")
     call("POST", f"{GITHUB}/repos/{repo}/issues/{number}/comments", token, {"body": text})
-    # A session holds a sandbox slot until it is deleted. Failed ones are kept.
-    for session in done:
-        call("DELETE", f"{OMNIGENT}/v1/sessions/{session}", omnigent_token())
 
 
 def main():
