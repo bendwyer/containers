@@ -3,7 +3,7 @@ agent-review
 
 Reviews open pull requests that carry the `agent-review` label. It runs once and exits, so schedule it.
 
-It removes the label and sends the diff to [Omnigent](https://github.com/omnigent-ai/omnigent) sessions. Three reviewers each look for one kind of problem, and a challenger then tries to disprove what they found. The result is posted as one comment, including what the challenger dismissed and why. The roles follow [Fullsend's review agents](https://github.com/fullsend-ai/agents).
+It removes the label and sends the diff to [Omnigent](https://github.com/omnigent-ai/omnigent) sessions. Three reviewers each look for one kind of problem, and a challenger then tries to disprove what they found. The result is posted as a review. Each finding on a line the diff shows gets its own conversation, and the rest are in the summary, with what the challenger dismissed and why. A complete review collapses the job's earlier summaries. Conversations stay open until a person resolves them. The roles follow [Fullsend's review agents](https://github.com/fullsend-ai/agents).
 
 It also sets an `agent-review` check on the commit:
 
@@ -17,7 +17,7 @@ If the check is made required, every pull request needs a review. Select this Gi
 
 Sessions are deleted once they answer. Failed ones are kept for a day so they can be read.
 
-Pull requests in private repositories are skipped. The GitHub credential stays in this container and never reaches an agent. Agents' text is escaped, so it cannot add links, mentions or HTML to the comment.
+Pull requests in private repositories are skipped. The GitHub credential stays in this container and never reaches an agent. Agents' text is escaped, so it cannot add links, mentions or HTML to the review.
 
 Omnigent needs these agents and two sandbox profiles:
 
