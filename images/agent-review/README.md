@@ -3,12 +3,16 @@ agent-review
 
 Reviews open pull requests that carry the `agent-review` label. It runs once and exits, so schedule it.
 
-It removes the label, sends the diff to an [Omnigent](https://github.com/omnigent-ai/omnigent) session and posts the answer as a plain text comment. Pull requests in private repositories are skipped. The GitHub credential stays in this container and never reaches the agent.
+It removes the label and sends the diff to [Omnigent](https://github.com/omnigent-ai/omnigent) sessions. Three reviewers each look for one kind of problem, and a challenger then tries to disprove what they found. The result is posted as one comment, including what the challenger dismissed and why. The roles follow [Fullsend's review agents](https://github.com/fullsend-ai/agents).
 
-Omnigent needs two agents and two sandbox profiles:
+Pull requests in private repositories are skipped. The GitHub credential stays in this container and never reaches an agent. Agents' text is escaped, so it cannot add links, mentions or HTML to the comment.
 
-- `pr-review` with profile `public-repos`, for branches in the repository. It reads a checkout of the default branch.
-- `outside-pr-review` with profile `no-github`, for forks. It gets no tools and no checkout.
+Omnigent needs these agents and two sandbox profiles:
+
+- `correctness-review`, `security-review`, `intent-review` and `challenge-review` with profile `public-repos`, for branches in the repository. They read a checkout of the default branch.
+- `outside-pr-review` with profile `no-github`, for forks. It works alone, with no tools and no checkout.
+
+The job tells each agent what format to answer in, so their prompts only need to say what to look for.
 
 Settings:
 
