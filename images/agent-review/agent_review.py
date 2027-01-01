@@ -23,6 +23,7 @@ MAX_DIFF = 300_000
 MAX_COMMENT = 60_000  # GitHub's limit is 65,536
 MAX_FINDINGS = 30  # from each reviewer
 NOTE = "_Automated review by AI agents. Check it before relying on it._"
+RETRY = f"Add the `{LABEL}` label again to retry."
 REVIEWERS = ("correctness-review", "security-review", "intent-review")
 SEVERITIES = ("critical", "high", "medium", "low")
 # Removes every tool that runs commands, ignores settings files and keeps reads in the checkout.
@@ -147,7 +148,7 @@ def release(session):
     """Delete a finished session, which holds a sandbox slot until then. Failed ones are kept."""
     try:
         call("DELETE", f"{OMNIGENT}/v1/sessions/{session}", omnigent_token())
-    except OSError as error:  # The answer is still good.
+    except Exception as error:  # The answer is still good.
         print(f"session {session} was not deleted: {error!r}", file=sys.stderr, flush=True)
 
 
@@ -193,11 +194,15 @@ def rank(finding):
 
 
 def read_findings(answer, reviewer):
-    # An empty list counts only on its own. In a sentence it says nothing about the result.
-    if re.fullmatch(r"\s*(?:```(?:json)?)?\s*\[\s*\]\s*(?:```)?\s*", answer):
-        return []
+    try:
+        items = parse(answer, "[", is_findings)
+    except ReviewError:
+        # An empty list counts only on a line of its own at the end, not inside a sentence.
+        if not re.search(r"(?:^|\n)\s*(?:```(?:json)?\s*)?\[\s*\]\s*(?:```)?\s*$", answer):
+            raise
+        items = []
     findings = []
-    for item in parse(answer, "[", is_findings):
+    for item in items:
         line = item.get("line")
         findings.append(
             {
@@ -262,9 +267,11 @@ def location(repo, sha, finding):
     return f"[`{label}`]({url}{f'#L{line}' if line else ''})"
 
 
-def comment(repo, sha, kept, removed, notes):
+def comment(repo, sha, kept, removed, notes, complete=True):
     kept = sorted(kept, key=rank)
     count = f"{len(kept)} problem{'' if len(kept) == 1 else 's'} found." if kept else "No problems found."
+    if not complete:
+        count = f"Incomplete review. {count}"
     parts = [NOTE, f"**{count}**", *notes]
     for finding in kept:
         parts.append(
@@ -291,6 +298,7 @@ def comment(repo, sha, kept, removed, notes):
 
 
 def review(token, repo, pull):
+    """Review one pull request and return whether every agent finished."""
     number = pull["number"]
     url = f"{GITHUB}/repos/{repo}/pulls/{number}"
     diff = call("GET", url, token, accept="application/vnd.github.diff")
@@ -327,9 +335,10 @@ def review(token, repo, pull):
         results = list(pool.map(run, agents))
     if all(found is None for found in results):
         raise ReviewError("no reviewer finished")
+    complete = None not in results
     for agent, found in zip(agents, results):
         if found is None:
-            notes.append(f"The {agent.removesuffix('-review')} reviewer did not finish.")
+            notes.append(f"The {agent.removesuffix('-review')} reviewer did not finish. {RETRY}")
         elif len(found) > MAX_FINDINGS:
             name = agent.removesuffix("-review")
             total = len(found)
@@ -349,16 +358,18 @@ def review(token, repo, pull):
             raise
         except Exception as error:
             print(f"challenge-review failed: {error!r}", file=sys.stderr, flush=True)
-            notes.append("The challenger did not finish, so these findings are unchecked.")
+            notes.append(f"The challenger did not finish, so these findings are unchecked. {RETRY}")
+            complete = False
 
-    text = comment(repo, pull["head"]["sha"], kept, removed, notes)
+    text = comment(repo, pull["head"]["sha"], kept, removed, notes, complete)
     if holds_secret(text):
         raise SecretError("the comment held what looks like a secret")
     call("POST", f"{GITHUB}/repos/{repo}/issues/{number}/comments", token, {"body": text})
+    return complete
 
 
 def main():
-    """Review what is labelled and return whether any review failed."""
+    """Review what is labelled and return whether any review failed or is incomplete."""
     failed = False
     for repo, pull in list(labelled(github_token())):
         issue = f"{GITHUB}/repos/{repo}/issues/{pull['number']}"
@@ -367,11 +378,12 @@ def main():
         # Removed first, so a review that fails is not started again every few minutes.
         call("DELETE", f"{issue}/labels/{LABEL}", token)
         try:
-            review(token, repo, pull)
+            if not review(token, repo, pull):
+                failed = True  # So a missing agent shows as a failed job, not only in comments.
         except Exception as error:  # One bad review must not stop the others.
             failed = True
             print(f"{repo}#{pull['number']} failed: {error!r}", file=sys.stderr, flush=True)
-            text = f"The automated review did not finish. Add the `{LABEL}` label again to retry."
+            text = f"The automated review did not finish. {RETRY}"
             call("POST", f"{issue}/comments", token, {"body": text})
     return failed
 

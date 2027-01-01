@@ -299,10 +299,12 @@ class AgentReview(unittest.TestCase):
     def test_json_is_found_among_other_text(self):
         answer = "I checked `args[0]` and `[1]`.\n" + json.dumps([finding()]) + "\nSee [x]."
         self.assertEqual(len(self.job.read_findings(answer, "security")), 1)
-        for empty in ("[]", " [ ]\n", "```json\n[]\n```"):
+        fenced = "```json\n[]\n```"
+        for empty in ("[]", " [ ]\n", fenced, "I found no issues.\n\n[]", f"None.\n{fenced}\n"):
             self.assertEqual(self.job.read_findings(empty, "security"), [])
-        with self.assertRaises(self.job.ReviewError):
-            self.job.read_findings("It returns `[]` on error, so I could not finish.", "security")
+        for unclear in ("It returns `[]` on error, so I could not finish.", "I could not finish: []"):
+            with self.assertRaises(self.job.ReviewError):
+                self.job.read_findings(unclear, "security")
 
     def test_the_comment_shows_each_finding_with_a_link(self):
         self.answers["security-review"] = [finding(severity="low"), finding(title="Worse", line=None)]
@@ -354,17 +356,30 @@ class AgentReview(unittest.TestCase):
                 self.setUp()
                 self.answers["security-review"] = [finding()]
                 self.answers["challenge-review"], self.broken = answer, broken
-                self.assertFalse(self.run_job())
+                self.assertTrue(self.run_job())
+                self.assertIn("**Incomplete review. 1 problem found.**", self.comment())
                 self.assertIn("It breaks", self.comment())
                 self.assertIn("these findings are unchecked", self.comment())
                 self.assertNotIn("challenge-review", self.deleted())
 
     def test_one_failed_reviewer_does_not_lose_the_others(self):
         self.answers["security-review"], self.broken = [finding()], ("intent-review",)
-        self.assertFalse(self.run_job())
+        self.assertTrue(self.run_job())
         self.assertIn("It breaks", self.comment())
-        self.assertIn("The intent reviewer did not finish.", self.comment())
+        self.assertIn("The intent reviewer did not finish. Add the `agent-review` label", self.comment())
         self.assertNotIn("intent-review", self.deleted())
+
+    def test_a_missing_reviewer_is_not_a_clean_result(self):
+        self.broken = ("security-review",)
+        self.assertTrue(self.run_job())
+        self.assertIn("**Incomplete review. No problems found.**", self.comment())
+
+    def test_failing_to_delete_a_session_keeps_its_answer(self):
+        for error in (OSError("down"), KeyError("access_token"), ValueError("not JSON")):
+            with self.subTest(error), mock.patch.object(self.job, "call", side_effect=error):
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    self.job.release("s1")
+                self.assertIn("session s1 was not deleted", log.getvalue())
 
     def test_odd_answers_are_refused_or_repaired(self):
         for answer in ("Looks good.", "[1]", '["x"]', "[{]", "{}"):
