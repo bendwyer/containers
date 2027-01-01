@@ -5,6 +5,7 @@ ability means changing this list on purpose.
 """
 
 import contextlib
+import functools
 import io
 import json
 import os
@@ -28,6 +29,7 @@ ALLOWED = [
     ("POST", REPO + r"/pulls/\d+/reviews"),
     ("POST", r"/gh/graphql"),  # Only the two requests in GRAPHQL.
     ("POST", REPO + r"/check-runs"),
+    ("GET", REPO + r"/commits/\w+/check-runs\?check_name=agent-review&filter=all&per_page=100"),
     ("PATCH", REPO + r"/check-runs/\d+"),
     ("POST", r"/om/oauth/token"),
     ("GET", r"/om/v1/agents"),
@@ -42,7 +44,7 @@ GRAPHQL = (  # Exact apart from spacing.
     "query($owner: String!, $name: String!, $number: Int!) {"
     " repository(owner: $owner, name: $name) { pullRequest(number: $number) {"
     " comments(last: 100) { nodes { id body isMinimized viewerDidAuthor } }"
-    " reviews(last: 100) { nodes { id body isMinimized viewerDidAuthor } } } } }",
+    " reviews(last: 100) { nodes { id body isMinimized viewerDidAuthor commit { oid } } } } } }",
     "mutation($id: ID!) {"
     " minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { clientMutationId } }",
 )
@@ -93,6 +95,10 @@ def finding(**changes):
     } | changes
 
 
+def review(findings, level="low", reason="Only a script."):
+    return {"risk": {"level": level, "reason": reason}, "findings": findings}
+
+
 class Fake(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -135,6 +141,10 @@ class Fake(BaseHTTPRequestHandler):
             answer = {"data": {"repository": {"pullRequest": nodes}}}
             if world.graphql_down and "minimizeComment" in query:
                 answer = {"data": {"minimizeComment": None}, "errors": [{"type": "FORBIDDEN"}]}
+        elif "/commits/" in path:
+            sha = path.split("/commits/")[1].split("/")[0]
+            answer = {"check_runs": [c for c in world.earlier if c["head_sha"] == sha]}
+            status = 500 if world.checks_down == "GET" else 200
         elif "/check-runs" in path:
             answer = {"id": 7}
             status = 500 if world.checks_down == self.command else 200
@@ -148,7 +158,9 @@ class Fake(BaseHTTPRequestHandler):
                 answer = {"id": f"s{len(world.sessions)}"}
         elif "/items?" in path:
             agent = world.agent(path)
-            text = world.answers.get(agent, '{"kept": []}' if agent == "challenge-review" else "[]")
+            text = world.answers.get(agent, {"kept": []} if agent == "challenge-review" else [])
+            if isinstance(text, list):
+                text = review(text, **world.risks.get(agent, {}))
             part = {"type": "output_text", "text": text if isinstance(text, str) else json.dumps(text)}
             answer = {"data": [{"type": "message", "role": "assistant", "content": [part]}]}
         elif re.fullmatch(r"/om/v1/sessions/s\d+", path) and self.command == "GET":
@@ -202,6 +214,11 @@ class AgentReview(unittest.TestCase):
         import agent_review
 
         cls.job = agent_review
+        # Each load checks the key again, which took most of the time these tests need.
+        load = functools.cache(serialization.load_pem_private_key)
+        loading = mock.patch("jwt.algorithms.load_pem_private_key", load)
+        loading.start()
+        cls.addClassCleanup(loading.stop)
 
     @classmethod
     def tearDownClass(cls):
@@ -219,6 +236,7 @@ class AgentReview(unittest.TestCase):
         self.old, self.pushed, self.pushed_late = [], {}, {}
         self.checks_down, self.comments_down, self.lines_refused = None, False, False
         self.results, self.graphql_down = {}, False
+        self.risks, self.earlier = {}, []
 
     def agent(self, path):
         return self.sessions[int(re.search(r"/s(\d+)", path).group(1)) - 1]
@@ -252,7 +270,7 @@ class AgentReview(unittest.TestCase):
         return start["head_sha"], end["conclusion"]
 
     def render(self, **changes):
-        found = self.job.read_findings(json.dumps([finding(**changes)]), "security")
+        found, _ = self.job.read_review(json.dumps(review([finding(**changes)])), "security")
         return self.job.summary("me/app", "abc123", found, [], [])
 
     def prompts(self):
@@ -374,14 +392,145 @@ class AgentReview(unittest.TestCase):
         self.assertEqual([m for m, _ in events[:last]].count("DELETE"), 3)
 
     def test_json_is_found_among_other_text(self):
-        answer = "I checked `args[0]` and `[1]`.\n" + json.dumps([finding()]) + "\nSee [x]."
-        self.assertEqual(len(self.job.read_findings(answer, "security")), 1)
-        fenced = "```json\n[]\n```"
-        for empty in ("[]", " [ ]\n", fenced, "I found no issues.\n\n[]", f"None.\n{fenced}\n"):
-            self.assertEqual(self.job.read_findings(empty, "security"), [])
-        for unclear in ("It returns `[]` on error, so I could not finish.", "I could not finish: []"):
+        none = json.dumps(review([]))
+        answer = f"I checked `{{}}` and `{none}`.\n" + json.dumps(review([finding()])) + "\nSee {x}."
+        self.assertEqual(len(self.job.read_review(answer, "security")[0]), 1)
+        fenced = f"```json\n{none}\n```"
+        for empty in (none, f" {none}\n", fenced, f"No issues.\n\n{none}", f"None.\n{fenced}\n"):
+            findings, risk = self.job.read_review(empty, "security")
+            self.assertEqual((findings, risk["severity"]), ([], "low"))
+        for unclear in (f"{none}\nis wrong, I could not finish.", f"I could not finish: {none}"):
             with self.assertRaises(self.job.ReviewError):
-                self.job.read_findings(unclear, "security")
+                self.job.read_review(unclear, "security")
+
+    def test_the_highest_risk_is_shown_and_never_affects_the_check(self):
+        self.risks = {
+            "security-review": {"level": "critical", "reason": "It deletes @someone's `data`."},
+            "intent-review": {"level": "medium"},
+        }
+        self.run_job()
+        self.assertIn("**Risk: critical** (security) It deletes `@someone's` `data`\\.", self.comment())
+        self.assertEqual(self.check(), ("abc123", "success"))
+        # A rating that is missing or odd hides nothing and loses no finding.
+        for odd in (None, "low", {}, {"level": "none"}, {"level": ["low"]}):
+            with self.subTest(odd):
+                self.setUp()
+                self.answers["security-review"] = {"risk": odd, "findings": [finding()]}
+                self.risks = {"correctness-review": {"level": "high", "reason": ["x"]}}
+                self.run_job()
+                self.assertIn("**Risk: high** (correctness)\n", self.comment())
+                self.assertEqual(self.check(), ("abc123", "failure"))
+        self.setUp()
+        self.answers = dict.fromkeys(INSIDE, {"findings": []})
+        self.run_job()
+        self.assertIn("**Risk: not rated**", self.comment())
+        self.assertEqual(self.check(), ("abc123", "success"))
+
+    def test_a_secret_in_the_risk_is_held_back(self):
+        self.risks["security-review"] = {"reason": f"It has {GITHUB_TOKEN}"}
+        self.assertTrue(self.run_job())
+        self.assertIn("did not finish", self.comment())
+        self.assertNotIn(GITHUB_TOKEN, self.comment() + self.log.getvalue())
+
+    def review_once(self):
+        """Run a review, then forget it apart from what GitHub would still know."""
+        self.run_job()
+        (start,), (end,) = self.sent("POST", "/check-runs"), self.sent("PATCH", "/check-runs/7")
+        mine = {"app": {"client_id": "app"}, "external_id": None, "id": 5}
+        self.earlier = [mine | start | end]
+        body = {"body": self.job.NOTE, "viewerDidAuthor": True, "isMinimized": False}
+        self.results["reviews"] = [body | {"id": "first", "commit": {"oid": start["head_sha"]}}]
+        self.requests, self.sessions = [], []
+
+    def test_an_unchanged_pull_request_keeps_its_result_without_a_new_review(self):
+        rebased = {"head": {"repo": {"full_name": "me/app"}, "ref": "b", "sha": "def456"}}
+        for answers, conclusion in (
+            ({}, "success"),
+            ({"security-review": [finding()]}, "failure"),
+            (
+                {
+                    "security-review": [finding()],
+                    "challenge-review": {"removed": [{"from": [1], "reason": "Handled."}]},
+                },
+                "action_required",
+            ),
+        ):
+            for pushed, sha in (({}, "abc123"), (rebased, "def456")):
+                with self.subTest(conclusion=conclusion, sha=sha):
+                    self.setUp()
+                    self.answers = answers
+                    self.review_once()
+                    self.pushed = pushed
+                    self.assertFalse(self.run_job())
+                    self.assertEqual(self.sessions, [])
+                    self.assertEqual(self.sent("POST", "/reviews") + self.sent("POST", "/comments"), [])
+                    self.assertEqual(self.collapsed(), [])
+                    self.assertEqual(self.check(), (sha, conclusion))
+                    (end,) = self.sent("PATCH", "/check-runs/7")
+                    self.assertEqual(end["output"], self.earlier[0]["output"])
+
+    def test_anything_else_gets_a_new_review(self):
+        other = {"base": {"repo": {"default_branch": "main"}, "ref": "other"}}
+
+        def change_check(**changes):
+            self.earlier[0] |= changes
+
+        for name, change in {
+            "diff": lambda: setattr(self, "diff", "+ another line"),
+            "title": lambda: setattr(self, "pulls", [pull(title="Another")]),
+            "description": lambda: setattr(self, "pushed", {"body": "Now described"}),
+            "base": lambda: setattr(self, "pushed", other),
+            "check from another app": lambda: change_check(app={"client_id": "someone"}),
+            "newer result for another change": lambda: self.earlier.append(
+                self.earlier[0] | {"id": 6, "external_id": "other", "conclusion": "failure"}
+            ),
+            "newer result that did not finish": lambda: self.earlier.insert(
+                0, self.earlier[0] | {"id": 6, "external_id": None}
+            ),
+            "another pull request": lambda: setattr(self, "pulls", [pull(number=2)]),
+            "check without an app": lambda: change_check(app=None),
+            "check still running": lambda: change_check(status="in_progress"),
+            "review by someone else": lambda: self.results["reviews"][0].update(viewerDidAuthor=False),
+            "commit is gone": lambda: self.results["reviews"][0].update(commit=None),
+            "checks cannot be read": lambda: setattr(self, "checks_down", "GET"),
+        }.items():
+            with self.subTest(name):
+                self.setUp()
+                self.review_once()
+                change()
+                self.assertFalse(self.run_job())
+                self.assertEqual(sorted(self.sessions), sorted(INSIDE))
+
+    def test_a_fork_does_not_get_the_pass_of_a_branch(self):
+        for head in ("stranger/app", None):
+            with self.subTest(head=head):
+                self.setUp()
+                self.review_once()
+                self.pulls = [pull(head=head)]
+                self.assertFalse(self.run_job())
+                self.assertEqual(self.sessions, ["outside-pr-review"])
+                self.assertEqual(self.check(), ("abc123", "action_required"))
+
+    def test_the_newest_result_is_reused_while_a_check_is_running(self):
+        self.review_once()
+        self.earlier += [
+            self.earlier[0] | {"id": 4, "external_id": "other"},
+            self.earlier[0] | {"id": 7, "external_id": None, "status": "in_progress"},
+            self.earlier[0] | {"id": 8, "external_id": "x", "app": {"client_id": "someone"}},
+        ]
+        self.assertFalse(self.run_job())
+        self.assertEqual(self.sessions, [])
+
+    def test_an_unfinished_review_is_never_reused(self):
+        for broken in (("intent-review",), AGENTS):
+            with self.subTest(broken):
+                self.setUp()
+                self.broken = broken
+                self.review_once()
+                self.assertIsNone(self.earlier[0]["external_id"])
+                self.broken = ()
+                self.assertFalse(self.run_job())
+                self.assertEqual(sorted(self.sessions), sorted(INSIDE))
 
     def test_the_comment_shows_each_finding_with_a_link(self):
         self.answers["security-review"] = [finding(severity="low"), finding(title="Worse", line=None)]
@@ -412,7 +561,8 @@ class AgentReview(unittest.TestCase):
         self.assertTrue(review["comments"][0]["body"].startswith("**High: Worse** (security)\n\nIt breaks"))
         url = "https://github.com/me/app/blob/abc123/src/app.py"
         self.assertIn(
-            "**5 problems found.**\n\nOn the changed lines below:\n\n"
+            "**5 problems found.**\n\n**Risk: low** (correctness) Only a script\\.\n\n"
+            "On the changed lines below:\n\n"
             f"- High: Worse ([`src/app.py:6`]({url}#L6))\n- Low: Changed ([`src/app.py:7`]({url}#L7))\n\n",
             review["body"],
         )
@@ -504,7 +654,15 @@ class AgentReview(unittest.TestCase):
         self.assertIn("Merged with:\n\n- High: One ([`src/app.py:7`]", text)
         self.assertIn("#### High: Four", text)  # The challenger forgot it, so it stays.
         self.assertIn("Dismissed by the challenger (1)", text)
+        self.assertIn("dismissed or lowered 2 problems rated critical or high. A person must", text)
         self.assertIn("- **High: Two**: Handled in `main`\\.", text)
+
+    def test_lowering_critical_to_high_needs_no_extra_note(self):
+        self.answers["security-review"] = [finding(severity="critical")]
+        self.answers["challenge-review"] = {"kept": [{"from": [1], "severity": "high"}]}
+        self.run_job()
+        self.assertIn("#### High (was critical): Breaks", self.comment())
+        self.assertNotIn("A person must check", self.comment())
 
     def test_the_challenger_cannot_lose_or_repeat_a_finding(self):
         for verdict in (
@@ -562,7 +720,7 @@ class AgentReview(unittest.TestCase):
                 self.assertIn("did not finish", self.comment())
         self.setUp()
         odd = {"severity": ["x"], "file": None, "line": "7", "title": 3, "description": {}}
-        self.answers["security-review"] = "Here it is:\n```json\n" + json.dumps([odd]) + "\n```"
+        self.answers["security-review"] = "Here it is:\n```json\n" + json.dumps(review([odd])) + "\n```"
         self.assertFalse(self.run_job())
         self.assertIn("#### High:", self.comment())
 
@@ -613,7 +771,7 @@ class AgentReview(unittest.TestCase):
         self.assertIn("only the start of it was reviewed", self.comment())
         for name, prompt in self.prompts().items():
             self.assertIn("was cut off here", prompt)
-            self.assertLess(len(prompt), self.job.MAX_DIFF + (1000 if name in INSIDE else 800_000))
+            self.assertLess(len(prompt), self.job.MAX_DIFF + (2000 if name in INSIDE else 800_000))
 
     def test_a_failed_review_says_so_and_does_not_stop_the_next(self):
         self.broken = AGENTS
@@ -652,9 +810,39 @@ class AgentReview(unittest.TestCase):
                 "action_required",
             ),
             (
-                "dismissed",
+                "high, dismissed",
                 {"answers": {"security-review": [finding()], "challenge-review": dismissed}},
+                "action_required",
+            ),
+            (
+                "medium, dismissed",
+                {
+                    "answers": {
+                        "security-review": [finding(severity="medium")],
+                        "challenge-review": dismissed,
+                    }
+                },
                 "success",
+            ),
+            *(
+                (
+                    f"{before} to {after}",
+                    {
+                        "answers": {
+                            "security-review": [finding(severity=before)],
+                            "challenge-review": {"kept": [{"from": [1], "severity": after}]},
+                        }
+                    },
+                    expected,
+                )
+                for before, after, expected in (
+                    ("critical", "high", "failure"),
+                    ("critical", "medium", "action_required"),
+                    ("critical", "low", "action_required"),
+                    ("high", "medium", "success"),
+                    ("high", "low", "action_required"),
+                    ("medium", "low", "success"),
+                )
             ),
             ("one reviewer failed", {"broken": ("intent-review",)}, "action_required"),
             ("all failed", {"broken": AGENTS}, "action_required"),

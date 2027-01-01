@@ -1,3 +1,3 @@
 #!/usr/bin/env bash
 
-echo "0.4.0"
+echo "0.5.0"
