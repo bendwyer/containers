@@ -355,17 +355,20 @@ class AgentReview(unittest.TestCase):
         }
         self.assertFalse(self.run_job())
         text = self.comment()
-        self.assertIn("#### Low: Three", text)
+        self.assertIn("#### Low (was critical): Three", text)
         self.assertIn("(security, correctness)", text)
-        self.assertIn("Merged with:\n\n- One ([`src/app.py:7`]", text)
+        self.assertIn("Merged with:\n\n- High: One ([`src/app.py:7`]", text)
         self.assertIn("#### High: Four", text)  # The challenger forgot it, so it stays.
         self.assertIn("Dismissed by the challenger (1)", text)
-        self.assertIn("- **Two**: Handled in `main`\\.", text)
+        self.assertIn("- **High: Two**: Handled in `main`\\.", text)
 
     def test_the_challenger_cannot_lose_or_repeat_a_finding(self):
         for verdict in (
             {"kept": [{"from": [1, 1, 9, "1", True, None]}, {"from": [1]}, {}], "removed": [{"from": 1}]},
             {"removed": []},
+            {"removed": [{"from": [1]}]},
+            {"removed": [{"from": [1], "reason": " \u200b "}]},
+            {"removed": [{"from": [1], "reason": ["x"]}]},
         ):
             with self.subTest(verdict=verdict):
                 self.setUp()
@@ -373,6 +376,7 @@ class AgentReview(unittest.TestCase):
                 self.answers["challenge-review"] = verdict
                 self.run_job()
                 self.assertEqual(self.comment().count("#### High: Breaks"), 1)
+                self.assertEqual(self.check(), ("abc123", "failure"))
 
     def test_a_failed_challenger_leaves_the_findings_unchecked(self):
         for answer, broken in (("no json", ()), ("{}", ()), ({"kept": 5}, ()), ({}, ("challenge-review",))):

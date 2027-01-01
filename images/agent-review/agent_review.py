@@ -254,11 +254,15 @@ def judge(findings, answer):
     for entry in verdict.get("kept", []):
         if same := sorted(take(entry), key=rank):
             severity = entry.get("severity")
-            best = same[0] | ({"severity": severity} if severity in SEVERITIES else {})
+            best = same[0]
+            if severity in SEVERITIES and severity != best["severity"]:
+                best = best | {"severity": severity, "was": best["severity"]}
             reviewers = dict.fromkeys(f["reviewer"] for f in same)
             kept.append(best | {"reviewer": ", ".join(reviewers), "merged": same[1:]})
     for entry in verdict.get("removed", []):
-        removed += [f | {"reason": clean(entry.get("reason"), 1000)} for f in take(entry)]
+        # Without a reason the finding stays.
+        if reason := clean(entry.get("reason"), 1000):
+            removed += [f | {"reason": reason} for f in take(entry)]
     return [*kept, *left.values()], removed
 
 
@@ -303,19 +307,24 @@ def comment(repo, sha, kept, removed, notes, complete=True):
         count = f"Incomplete review. {count}"
     parts = [NOTE, f"**{count}**", *notes]
     for finding in kept:
+        was = f" (was {finding['was']})" if "was" in finding else ""
         parts.append(
-            f"#### {finding['severity'].capitalize()}: {markdown(finding['title'])}\n\n"
+            f"#### {finding['severity'].capitalize()}{was}: {markdown(finding['title'])}\n\n"
             f"{location(repo, sha, finding)} ({finding['reviewer']})\n\n"
             f"{markdown(finding['description'])}\n\n**Fix:** {markdown(finding['remediation'])}"
         )
         # So a wrong merge by the challenger does not hide a separate problem.
         if merged := finding.get("merged"):
-            lines = [f"- {markdown(f['title'])} ({location(repo, sha, f)})" for f in merged]
+            lines = [
+                f"- {f['severity'].capitalize()}: {markdown(f['title'])} ({location(repo, sha, f)})"
+                for f in merged
+            ]
             parts[-1] += "\n\nMerged with:\n\n" + "\n".join(lines)
     if removed:
         parts.append(f"<details><summary>Dismissed by the challenger ({len(removed)})</summary>")
         for finding in removed:
-            parts.append(f"- **{markdown(finding['title'])}**: {markdown(finding['reason'])}")
+            title = f"{finding['severity'].capitalize()}: {markdown(finding['title'])}"
+            parts.append(f"- **{title}**: {markdown(finding['reason'])}")
         parts.append("</details>")
     text, cut = "", "\n\nThe rest was cut off to fit in a comment."
     for part in parts:
