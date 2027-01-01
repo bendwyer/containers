@@ -28,12 +28,25 @@ ALLOWED = [
     ("POST", r"/om/oauth/token"),
     ("GET", r"/om/v1/agents"),
     ("POST", r"/om/v1/sessions"),
-    ("PUT", r"/om/v1/sessions/s1/permissions"),
-    ("GET", r"/om/v1/sessions/s1"),
-    ("GET", r"/om/v1/sessions/s1/items\?order=desc&limit=20"),
-    ("DELETE", r"/om/v1/sessions/s1"),
+    ("PUT", r"/om/v1/sessions/s\d+/permissions"),
+    ("GET", r"/om/v1/sessions/s\d+"),
+    ("GET", r"/om/v1/sessions/s\d+/items\?order=desc&limit=20"),
+    ("DELETE", r"/om/v1/sessions/s\d+"),
 ]
 GITHUB_TOKEN, OMNIGENT_TOKEN, MACHINE_SECRET = "github-token", "omnigent-token", "machine-secret"
+INSIDE = ("correctness-review", "security-review", "intent-review")
+AGENTS = (*INSIDE, "challenge-review", "outside-pr-review")
+
+
+def finding(**changes):
+    return {
+        "severity": "high",
+        "file": "src/app.py",
+        "line": 7,
+        "title": "Breaks",
+        "description": "It breaks.",
+        "remediation": "Mend it.",
+    } | changes
 
 
 class Fake(BaseHTTPRequestHandler):
@@ -64,15 +77,18 @@ class Fake(BaseHTTPRequestHandler):
                 world.problems.append("the diff was not asked for as a diff")
             answer = world.diff
         elif path == "/om/v1/agents":
-            names = ("pr-review", "outside-pr-review")
-            answer = {"data": [{"name": name, "id": f"id-{name}"} for name in names]}
+            answer = {"data": [{"name": name, "id": f"id-{name}"} for name in AGENTS]}
         elif path == "/om/v1/sessions":
-            answer = {"id": "s1"}
+            with world.lock:
+                world.sessions.append(json.loads(body)["agent_id"].removeprefix("id-"))
+                answer = {"id": f"s{len(world.sessions)}"}
         elif "/items?" in path:
-            part = {"type": "output_text", "text": world.answer}
+            agent = world.agent(path)
+            text = world.answers.get(agent, '{"kept": []}' if agent == "challenge-review" else "[]")
+            part = {"type": "output_text", "text": text if isinstance(text, str) else json.dumps(text)}
             answer = {"data": [{"type": "message", "role": "assistant", "content": [part]}]}
-        elif path == "/om/v1/sessions/s1" and self.command == "GET":
-            answer = {"status": world.status}
+        elif re.fullmatch(r"/om/v1/sessions/s\d+", path) and self.command == "GET":
+            answer = {"status": "failed" if world.agent(path) in world.broken else "idle"}
         data = (answer if isinstance(answer, str) else json.dumps(answer)).encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
@@ -89,7 +105,7 @@ def pull(number=1, repo="me/app", head="me/app", labels=("agent-review",), title
         "title": title,
         "body": None,
         "labels": [{"name": name} for name in labels],
-        "head": {"repo": head and {"full_name": head}, "ref": "evil-branch"},
+        "head": {"repo": head and {"full_name": head}, "ref": "evil-branch", "sha": "abc123"},
         "base": {"repo": {"default_branch": "main"}},
     }
 
@@ -132,7 +148,13 @@ class AgentReview(unittest.TestCase):
         self.server.world = self
         self.requests, self.problems = [], []
         self.repos = [{"full_name": "me/app", "private": False}]
-        self.pulls, self.diff, self.answer, self.status = [pull()], "+ a line", "Fine.", "idle"
+        self.job.SECRETS = {MACHINE_SECRET}
+        self.pulls, self.diff = [pull()], "+ a line"
+        self.lock, self.sessions = threading.Lock(), []
+        self.answers, self.broken = {}, ()
+
+    def agent(self, path):
+        return self.sessions[int(re.search(r"/s(\d+)", path).group(1)) - 1]
 
     def run_job(self):
         self.log = io.StringIO()
@@ -152,41 +174,54 @@ class AgentReview(unittest.TestCase):
         (body,) = self.sent("POST", "/comments")
         return body["body"]
 
-    def session(self):
-        (body,) = self.sent("POST", "/v1/sessions")
-        return body
+    def render(self, **changes):
+        found = self.job.read_findings(json.dumps([finding(**changes)]), "security")
+        return self.job.comment("me/app", "abc123", found, [], [])
 
-    def test_branch_gets_a_read_only_agent_on_the_default_branch(self):
+    def prompts(self):
+        return {
+            body["agent_id"].removeprefix("id-"): body["initial_input"]["data"]["content"][0]["text"]
+            for body in self.sent("POST", "/v1/sessions")
+        }
+
+    def deleted(self):
+        return sorted(self.agent(p) for m, p, _ in self.requests if m == "DELETE" and "/sessions/" in p)
+
+    def test_branches_get_read_only_agents_on_the_default_branch(self):
+        self.answers["security-review"] = [finding()]
         self.assertFalse(self.run_job())
-        session = self.session()
-        self.assertEqual(session["agent_id"], "id-pr-review")
-        self.assertEqual(session["sandbox_profile_id"], "public-repos")
-        self.assertEqual(session["workspace"], "https://github.com/me/app#main")
-        self.assertEqual(
-            session["terminal_launch_args"],
-            [
-                "--restricted",
-                "--strict-mcp-config",
-                "--permission-mode",
-                "dontAsk",
-                "--tools=Read,Grep,Glob",
-            ],
-        )
-        self.assertIn("Fine.", self.comment())
-        self.assertEqual(len(self.sent("DELETE", "/v1/sessions/s1")), 1)
+        sessions = self.sent("POST", "/v1/sessions")
+        self.assertEqual(sorted(self.sessions), sorted([*INSIDE, "challenge-review"]))
+        for session in sessions:
+            self.assertEqual(session["sandbox_profile_id"], "public-repos")
+            self.assertEqual(session["workspace"], "https://github.com/me/app#main")
+            self.assertEqual(
+                session["terminal_launch_args"],
+                [
+                    "--restricted",
+                    "--strict-mcp-config",
+                    "--permission-mode",
+                    "dontAsk",
+                    "--tools=Read,Grep,Glob",
+                ],
+            )
+        self.assertEqual(self.deleted(), sorted(self.sessions))
 
     def test_outside_pull_requests_get_no_tools_and_no_checkout(self):
         for head in ("stranger/app", None):  # None is a fork that was deleted.
             with self.subTest(head=head):
                 self.setUp()
                 self.pulls = [pull(head=head)]
+                self.answers["outside-pr-review"] = [finding()]
                 self.assertFalse(self.run_job())
-                session = self.session()
+                # Nothing else may see it, the challenger included.
+                (session,) = self.sent("POST", "/v1/sessions")
                 self.assertEqual(session["agent_id"], "id-outside-pr-review")
                 self.assertEqual(session["sandbox_profile_id"], "no-github")
                 self.assertIsNone(session["workspace"])
                 self.assertIn("--restricted", session["terminal_launch_args"])
                 self.assertEqual(session["terminal_launch_args"][-1], "--tools=")
+                self.assertIn("It breaks", self.comment())
 
     def test_only_labelled_pull_requests_in_public_repositories(self):
         self.repos.append({"full_name": "me/secret", "private": True})
@@ -202,11 +237,12 @@ class AgentReview(unittest.TestCase):
 
     def test_no_credential_reaches_the_sandbox(self):
         self.run_job()
-        session = json.dumps(self.session())
+        session = json.dumps(self.sent("POST", "/v1/sessions"))
         for secret in (GITHUB_TOKEN, OMNIGENT_TOKEN, MACHINE_SECRET, "PRIVATE KEY"):
             self.assertNotIn(secret, session)
 
     def test_answers_with_a_secret_are_held_back(self):
+        self.job.SECRETS.add(GITHUB_TOKEN)
         for secret in (
             GITHUB_TOKEN,
             MACHINE_SECRET,
@@ -216,48 +252,205 @@ class AgentReview(unittest.TestCase):
             "sk-ant-oat01-" + "a" * 20,
             "eyJhbGciOiJSUzI1NiJ9.e30.x",
         ):
-            with self.subTest(secret=secret[:12]):
+            # Invisible characters, formatting and the field it sits in must not hide it.
+            for name, hidden in {
+                "plain": secret,
+                "split": secret[:5] + "\u200b" + secret[5:],
+                "code": secret[:5] + "``" + secret[5:],
+            }.items():
+                for field in ("title", "description", "remediation", "file"):
+                    with self.subTest(secret=secret[:12], name=name, field=field):
+                        with self.assertRaises(self.job.SecretError):
+                            self.render(**{field: f"Found {hidden}"})
+                # The finished comment is checked too.
+                self.assertTrue(self.job.holds_secret(self.job.markdown(secret)))
+        self.assertFalse(self.job.holds_secret(self.render()))
+        self.job.SECRETS.add("a`b")
+        self.assertTrue(self.job.holds_secret("x a`b"))
+        self.answers["security-review"] = [finding(title=f"Found {GITHUB_TOKEN}")]
+        self.assertTrue(self.run_job())
+        self.assertIn("did not finish", self.comment())
+        self.assertNotIn(GITHUB_TOKEN, self.comment() + self.log.getvalue())
+
+    def test_a_secret_is_found_before_it_is_cut_short(self):
+        self.job.SECRETS.add(GITHUB_TOKEN)
+        for field, limit in (("title", 200), ("description", 2000), ("remediation", 1000), ("file", 300)):
+            with self.subTest(field), self.assertRaises(self.job.SecretError):
+                self.render(**{field: "x" * (limit - 10) + " " + GITHUB_TOKEN})
+        self.answers["security-review"] = [finding()]
+        reason = "x" * 990 + " " + GITHUB_TOKEN
+        self.answers["challenge-review"] = {"removed": [{"from": [1], "reason": reason}]}
+        self.assertTrue(self.run_job())
+        self.assertNotIn(GITHUB_TOKEN[:5], self.comment())
+
+    def test_the_worst_findings_are_kept_when_there_are_too_many(self):
+        self.answers["security-review"] = [finding(severity="low")] * 30 + [finding(severity="critical")]
+        self.assertFalse(self.run_job())
+        self.assertIn("The security reviewer found 31 problems. Only the 30 worst are used.", self.comment())
+        self.assertIn("#### Critical: Breaks", self.comment())
+
+    def test_reviewers_free_their_slots_before_the_challenger_starts(self):
+        self.answers["security-review"] = [finding()]
+        self.run_job()
+        events = [(m, p) for m, p, _ in self.requests if "/sessions" in p and m in ("POST", "DELETE")]
+        last = max(i for i, (m, _) in enumerate(events) if m == "POST")
+        self.assertEqual([m for m, _ in events[:last]].count("DELETE"), 3)
+
+    def test_json_is_found_among_other_text(self):
+        answer = "I checked `args[0]` and `[1]`.\n" + json.dumps([finding()]) + "\nSee [x]."
+        self.assertEqual(len(self.job.read_findings(answer, "security")), 1)
+        fenced = "```json\n[]\n```"
+        for empty in ("[]", " [ ]\n", fenced, "I found no issues.\n\n[]", f"None.\n{fenced}\n"):
+            self.assertEqual(self.job.read_findings(empty, "security"), [])
+        for unclear in ("It returns `[]` on error, so I could not finish.", "I could not finish: []"):
+            with self.assertRaises(self.job.ReviewError):
+                self.job.read_findings(unclear, "security")
+
+    def test_the_comment_shows_each_finding_with_a_link(self):
+        self.answers["security-review"] = [finding(severity="low"), finding(title="Worse", line=None)]
+        self.run_job()
+        text = self.comment()
+        self.assertIn("**2 problems found.**", text)
+        self.assertLess(text.index("#### High: Worse"), text.index("#### Low: Breaks"))
+        url = "https://github.com/me/app/blob/abc123/src/app.py"
+        self.assertIn(f"[`src/app.py:7`]({url}#L7) (security)", text)
+        self.assertIn(f"[`src/app.py`]({url}) (security)", text)
+        self.assertIn("**Fix:** Mend it\\.", text)
+
+    def test_nothing_found_needs_no_challenger(self):
+        self.assertFalse(self.run_job())
+        self.assertEqual(sorted(self.sessions), sorted(INSIDE))
+        self.assertIn("No problems found", self.comment())
+
+    def test_the_challenger_can_merge_lower_and_dismiss(self):
+        self.answers["correctness-review"] = [finding(title="One"), finding(title="Two")]
+        self.answers["security-review"] = [finding(title="Three", severity="critical"), finding(title="Four")]
+        self.answers["challenge-review"] = {
+            "kept": [{"from": [1, 3], "severity": "low"}],
+            "removed": [{"from": [2], "reason": "Handled in `main`."}],
+        }
+        self.assertFalse(self.run_job())
+        text = self.comment()
+        self.assertIn("#### Low: Three", text)
+        self.assertIn("(security, correctness)", text)
+        self.assertIn("Merged with:\n\n- One ([`src/app.py:7`]", text)
+        self.assertIn("#### High: Four", text)  # The challenger forgot it, so it stays.
+        self.assertIn("Dismissed by the challenger (1)", text)
+        self.assertIn("- **Two**: Handled in `main`\\.", text)
+
+    def test_the_challenger_cannot_lose_or_repeat_a_finding(self):
+        for verdict in (
+            {"kept": [{"from": [1, 1, 9, "1", True, None]}, {"from": [1]}, {}], "removed": [{"from": 1}]},
+            {"removed": []},
+        ):
+            with self.subTest(verdict=verdict):
                 self.setUp()
-                self.answer = f"Looks good {secret}"
+                self.answers["security-review"] = [finding()]
+                self.answers["challenge-review"] = verdict
+                self.run_job()
+                self.assertEqual(self.comment().count("#### High: Breaks"), 1)
+
+    def test_a_failed_challenger_leaves_the_findings_unchecked(self):
+        for answer, broken in (("no json", ()), ("{}", ()), ({"kept": 5}, ()), ({}, ("challenge-review",))):
+            with self.subTest(answer=answer):
+                self.setUp()
+                self.answers["security-review"] = [finding()]
+                self.answers["challenge-review"], self.broken = answer, broken
+                self.assertTrue(self.run_job())
+                self.assertIn("**Incomplete review. 1 problem found.**", self.comment())
+                self.assertIn("It breaks", self.comment())
+                self.assertIn("these findings are unchecked", self.comment())
+                self.assertNotIn("challenge-review", self.deleted())
+
+    def test_one_failed_reviewer_does_not_lose_the_others(self):
+        self.answers["security-review"], self.broken = [finding()], ("intent-review",)
+        self.assertTrue(self.run_job())
+        self.assertIn("It breaks", self.comment())
+        self.assertIn("The intent reviewer did not finish. Add the `agent-review` label", self.comment())
+        self.assertNotIn("intent-review", self.deleted())
+
+    def test_a_missing_reviewer_is_not_a_clean_result(self):
+        self.broken = ("security-review",)
+        self.assertTrue(self.run_job())
+        self.assertIn("**Incomplete review. No problems found.**", self.comment())
+
+    def test_failing_to_delete_a_session_keeps_its_answer(self):
+        for error in (OSError("down"), KeyError("access_token"), ValueError("not JSON")):
+            with self.subTest(error), mock.patch.object(self.job, "call", side_effect=error):
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    self.job.release("s1")
+                self.assertIn("session s1 was not deleted", log.getvalue())
+
+    def test_odd_answers_are_refused_or_repaired(self):
+        for answer in ("Looks good.", "[1]", '["x"]', "[{]", "{}"):
+            with self.subTest(answer=answer):
+                self.setUp()
+                self.answers = dict.fromkeys(INSIDE, answer)
                 self.assertTrue(self.run_job())
                 self.assertIn("did not finish", self.comment())
-                self.assertNotIn(secret, self.comment() + self.log.getvalue())
+        self.setUp()
+        odd = {"severity": ["x"], "file": None, "line": "7", "title": 3, "description": {}}
+        self.answers["security-review"] = "Here it is:\n```json\n" + json.dumps([odd]) + "\n```"
+        self.assertFalse(self.run_job())
+        self.assertIn("#### Medium:", self.comment())
 
-    def test_answers_cannot_leave_the_code_block(self):
-        for answer in (
-            "```\n````\n@someone [a](//evil.test)",
-            "`" * 5000,
-            "``\u200b``\n<img src=//evil.test>",
-            "``\r``\n@someone",
-            "  ````\n@someone",
-            "\u202e````\u202c\n@someone",
+    def test_agent_text_cannot_add_links_mentions_or_html(self):
+        for text in (
+            "@someone",
+            "see https://evil.test/x now",
+            "www.evil.test",
+            "me/other#12 and #12 and GH-12",
+            "[a](//evil.test) ![a](//evil.test)",
+            "<img src=//evil.test><!-- x",
+            "</details> # heading",
+            "`a` @someone `b",
+            "`` @someone ``",
+            "me/other#``12 and GH``-12 and @``someone and www``.evil.test",
+            "a\n\n# heading\n@someone",
+            "$`x`$ $$x$$",
         ):
-            with self.subTest(answer=answer[:20]):
-                self.setUp()
-                self.answer = answer
-                self.assertFalse(self.run_job())
-                text = self.comment().removeprefix(self.job.NOTE)
-                self.assertTrue(text.startswith("````text\n"))
-                self.assertTrue(text.endswith("\n````"))
-                self.assertEqual(text.count("````"), 2)
-                self.assertNotRegex(text, "[\u200b\u202c\u202e\r]")
+            for field in ("title", "description", "remediation"):
+                with self.subTest(text=text, field=field):
+                    body = self.render(**{field: text}).removeprefix(self.job.NOTE).replace("#### High:", "")
+                    body = re.sub(r"\[`src/app.py:7`\]\(\S+\)", "", body)
+                    # What is left outside code must hold nothing GitHub acts on.
+                    outside = re.sub(r"`[^`\n]+`", "", body)
+                    self.assertNotRegex(re.sub(r"\\.", "", outside), r"[@#<>\[\]!$`]|://|www\.|GH-")
+                    # GitHub links these even when they are escaped.
+                    self.assertNotRegex(outside.replace("\\", ""), r"@\w|#\d|GH-\d|://|www\.")
+
+    def test_odd_paths_are_not_linked(self):
+        for path in ("../../../evil", "a](//evil.test)", "a\nb`c", "//evil.test/?x", ""):
+            with self.subTest(path=path):
+                links = re.findall(r"\]\((\S+)\)", re.sub(r"\\.", "", self.render(file=path)))
+                for link in links:
+                    self.assertTrue(link.startswith("https://github.com/me/app/blob/abc123/"))
+                    self.assertNotIn("..", link)
 
     def test_long_diffs_and_answers_are_cut(self):
-        self.diff, self.answer = "x" * 2_000_000, "y " * 500_000
-        self.assertFalse(self.run_job())
-        prompt = self.session()["initial_input"]["data"]["content"][0]["text"]
-        self.assertLess(len(prompt), self.job.MAX_DIFF + 1000)
-        self.assertIn("was cut off here", prompt)
-        self.assertLess(len(self.comment()), 65_536)
+        self.diff = "x" * 2_000_000
+        long = finding(description="*\t" * 3000, title="* " * 500, remediation="@a " * 1000)
+        self.answers = {name: [long] * 40 for name in INSIDE}
+        self.answers["challenge-review"] = {"removed": [{"from": list(range(1, 91)), "reason": "* " * 1500}]}
+        for verdict in (self.answers["challenge-review"], {"kept": []}):
+            self.requests, self.sessions = [], []
+            self.answers["challenge-review"] = verdict
+            self.assertFalse(self.run_job())
+            self.assertLess(len(self.comment()), 65_536)
+            self.assertIn("cut off to fit", self.comment())
+        self.assertIn("only the start of it was reviewed", self.comment())
+        for name, prompt in self.prompts().items():
+            self.assertIn("was cut off here", prompt)
+            self.assertLess(len(prompt), self.job.MAX_DIFF + (1000 if name in INSIDE else 800_000))
 
     def test_a_failed_review_says_so_and_does_not_stop_the_next(self):
-        self.status = "failed"
+        self.broken = AGENTS
         self.pulls = [pull(1), pull(2)]
         self.assertTrue(self.run_job())
         comments = self.sent("POST", "/comments")
         self.assertEqual(len(comments), 2)
         self.assertTrue(all("did not finish" in body["body"] for body in comments))
-        self.assertEqual(self.sent("DELETE", "/v1/sessions/s1"), [])
+        self.assertEqual(self.deleted(), [])
 
     def test_label_goes_before_the_review_starts(self):
         self.run_job()

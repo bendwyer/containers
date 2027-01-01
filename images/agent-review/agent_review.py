@@ -1,39 +1,65 @@
 """Review every open pull request that carries the agent-review label.
 
-The agent never holds a credential that can write to GitHub. This job fetches the diff, checks
-the answer and posts it.
+Three reviewers each look for one kind of problem, then a challenger tries to disprove what they
+found. None of them holds a credential that can write to GitHub. This job fetches the diff, checks
+the answers and posts them.
 """
 
 import json
 import os
 import re
 import sys
-import textwrap
 import time
 import unicodedata
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import jwt
 
 LABEL = "agent-review"
 ANSWER_TIMEOUT_S = 15 * 60
 MAX_DIFF = 300_000
-MAX_COMMENT = 50_000  # GitHub's limit is 65,536
-NOTE = "_Automated review by an AI agent. Check it before relying on it._\n\n"
+MAX_COMMENT = 60_000  # GitHub's limit is 65,536
+MAX_FINDINGS = 30  # from each reviewer
+NOTE = "_Automated review by AI agents. Check it before relying on it._"
+RETRY = f"Add the `{LABEL}` label again to retry."
+REVIEWERS = ("correctness-review", "security-review", "intent-review")
+SEVERITIES = ("critical", "high", "medium", "low")
 # Removes every tool that runs commands, ignores settings files and keeps reads in the checkout.
 RESTRICTED = ["--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk"]
 LOOKS_SECRET = re.compile(
     r"gh[pousr]_\w{20,}|github_pat_\w{20,}|sk-ant-\S{10,}|eyJ[\w-]{10,}\.|PRIVATE KEY"
 )
 
+FINDINGS_FORMAT = """\
+Reply with one JSON array and nothing else. Use [] if you find nothing. Each finding is:
+{"severity": "critical|high|medium|low", "file": "<path>", "line": <line in the new file, or null>,
+ "title": "<the problem in under 12 words>", "description": "<what goes wrong, and when>",
+ "remediation": "<the fix>"}
+Count the line from the hunk header, and use null if you are not sure of it. Put code in backticks.
+Never claim to have checked more than you did.
+"""
+VERDICT_FORMAT = """\
+Reply with one JSON object and nothing else. Use each finding's number exactly once:
+{"kept": [{"from": [<numbers>], "severity": "critical|high|medium|low"}],
+ "removed": [{"from": [<numbers>], "reason": "<the evidence, with code in backticks>"}]}
+"""
+# Text GitHub would turn into a link or a mention, or read as maths. Shown as code instead.
+ACTIVE = re.compile(r"@|#\d|://|www\.|\$|\bGH-\d|\b[0-9a-f]{7,40}\b", re.IGNORECASE)
+
 OMNIGENT = os.environ["OMNIGENT_URL"]
 GITHUB = os.environ.get("GITHUB_URL", "https://api.github.com")
 MACHINE_SECRET = os.environ["MACHINE_CLIENT_SECRET"]
+SECRETS = {MACHINE_SECRET}  # Every GitHub token is added once it is made.
 
 
 class ReviewError(Exception):
     pass
+
+
+class SecretError(ReviewError):
+    """Stops the whole review, where another error only loses one agent's answer."""
 
 
 def call(method, url, token=None, body=None, form=None, accept="application/json"):
@@ -53,7 +79,9 @@ def github_token():
     claims = {"iss": os.environ["APP_CLIENT_ID"], "iat": now - 60, "exp": now + 300}
     signed = jwt.encode(claims, os.environ["APP_PRIVATE_KEY"], "RS256")
     url = f"{GITHUB}/app/installations/{os.environ['APP_INSTALLATION_ID']}/access_tokens"
-    return json.loads(call("POST", url, signed, {"permissions": {"pull_requests": "write"}}))["token"]
+    token = json.loads(call("POST", url, signed, {"permissions": {"pull_requests": "write"}}))["token"]
+    SECRETS.add(token)
+    return token
 
 
 def omnigent_token():
@@ -116,49 +144,232 @@ def ask(agent, profile, tools, workspace, prompt):
     raise ReviewError(f"session {session} gave no answer in time")
 
 
-def plain(text):
-    """Wrap an answer in a code block, where GitHub renders no links, images, HTML or mentions."""
-    text = text.expandtabs(4)
-    text = "".join(c for c in text if c == "\n" or unicodedata.category(c) not in ("Cc", "Cf"))
-    # Shorter than the fence, so the answer cannot close the block.
-    text = re.sub("`{4,}", "```", text)
-    lines = [textwrap.fill(line, 100, subsequent_indent="  ") for line in text.split("\n")]
-    return "\n".join(["````text", *lines, "````"])
+def release(session):
+    """Delete a finished session, which holds a sandbox slot until then. Failed ones are kept."""
+    try:
+        call("DELETE", f"{OMNIGENT}/v1/sessions/{session}", omnigent_token())
+    except Exception as error:  # The answer is still good.
+        print(f"session {session} was not deleted: {error!r}", file=sys.stderr, flush=True)
+
+
+def parse(answer, opening, wanted):
+    """Return the first JSON in an answer that is what was asked for, ignoring any text around it."""
+    decoder = json.JSONDecoder()
+    for start in re.finditer(re.escape(opening), answer):
+        try:
+            value, _ = decoder.raw_decode(answer, start.start())
+        except ValueError:
+            continue
+        if wanted(value):
+            return value
+    raise ReviewError("an answer was not the JSON it was asked for")
+
+
+def is_findings(value):
+    return bool(value) and all(isinstance(item, dict) and "title" in item for item in value)
+
+
+def holds_secret(text):
+    """Look for a secret, ignoring the characters that formatting adds."""
+
+    def bare(value):
+        return re.sub(r"[\\`]", "", value)
+
+    return bool(LOOKS_SECRET.search(bare(text))) or any(bare(s) in bare(text) for s in SECRETS)
+
+
+def clean(value, limit):
+    """Return a value as one line of visible text."""
+    text = value if isinstance(value, str) else ""
+    text = "".join(c for c in text if c.isspace() or unicodedata.category(c) not in ("Cc", "Cf"))
+    text = " ".join(text.split())
+    # Checked before a cut or formatting could leave too little of a secret to recognise.
+    if holds_secret(text):
+        raise SecretError("an answer held what looks like a secret")
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def rank(finding):
+    return SEVERITIES.index(finding["severity"])
+
+
+def read_findings(answer, reviewer):
+    try:
+        items = parse(answer, "[", is_findings)
+    except ReviewError:
+        # An empty list counts only on a line of its own at the end, not inside a sentence.
+        if not re.search(r"(?:^|\n)\s*(?:```(?:json)?\s*)?\[\s*\]\s*(?:```)?\s*$", answer):
+            raise
+        items = []
+    findings = []
+    for item in items:
+        line = item.get("line")
+        findings.append(
+            {
+                "severity": item.get("severity") if item.get("severity") in SEVERITIES else "medium",
+                "file": clean(item.get("file"), 300),
+                "line": line if type(line) is int and line > 0 else None,
+                "title": clean(item.get("title"), 200),
+                "description": clean(item.get("description"), 2000),
+                "remediation": clean(item.get("remediation"), 1000),
+                "reviewer": reviewer,
+            }
+        )
+    return sorted(findings, key=rank)
+
+
+def judge(findings, answer):
+    """Apply the challenger's answer. A finding it forgot, or used twice, is kept as it was."""
+    verdict = parse(answer, "{", lambda value: "kept" in value or "removed" in value)
+    left = dict(enumerate(findings, 1))
+
+    def take(entry):
+        numbers = entry["from"] if isinstance(entry.get("from"), list) else []
+        return [left.pop(n) for n in numbers if type(n) is int and n in left]
+
+    kept, removed = [], []
+    for entry in verdict.get("kept", []):
+        if same := sorted(take(entry), key=rank):
+            severity = entry.get("severity")
+            best = same[0] | ({"severity": severity} if severity in SEVERITIES else {})
+            reviewers = dict.fromkeys(f["reviewer"] for f in same)
+            kept.append(best | {"reviewer": ", ".join(reviewers), "merged": same[1:]})
+    for entry in verdict.get("removed", []):
+        removed += [f | {"reason": clean(entry.get("reason"), 1000)} for f in take(entry)]
+    return [*kept, *left.values()], removed
+
+
+def markdown(text):
+    """Escape an agent's text so that only its inline code is formatted."""
+
+    def word(match):
+        if ACTIVE.search(match.group()):
+            return f"`{match.group()}`"
+        return re.sub(r"([!-/:-@\[-`{-~])", r"\\\1", match.group())
+
+    # Several backticks in a row could hide a link from the check on each word.
+    # An odd backtick has no partner, so the text after it is prose.
+    pieces = re.sub("``+", " ", text).split("`")
+    if len(pieces) % 2 == 0:
+        pieces[-2:] = [" ".join(pieces[-2:])]
+    return "".join(
+        re.sub(r"\S+", word, piece) if i % 2 == 0 else f"`{piece}`" if piece.strip() else ""
+        for i, piece in enumerate(pieces)
+    )
+
+
+def location(repo, sha, finding):
+    path, line = finding["file"], finding["line"]
+    label = f"{path}:{line}" if line else path
+    if not re.fullmatch(r"[\w.+/ -]+", path) or ".." in path:
+        return markdown(label)
+    url = f"https://github.com/{repo}/blob/{sha}/{urllib.parse.quote(path)}"
+    return f"[`{label}`]({url}{f'#L{line}' if line else ''})"
+
+
+def comment(repo, sha, kept, removed, notes, complete=True):
+    kept = sorted(kept, key=rank)
+    count = f"{len(kept)} problem{'' if len(kept) == 1 else 's'} found." if kept else "No problems found."
+    if not complete:
+        count = f"Incomplete review. {count}"
+    parts = [NOTE, f"**{count}**", *notes]
+    for finding in kept:
+        parts.append(
+            f"#### {finding['severity'].capitalize()}: {markdown(finding['title'])}\n\n"
+            f"{location(repo, sha, finding)} ({finding['reviewer']})\n\n"
+            f"{markdown(finding['description'])}\n\n**Fix:** {markdown(finding['remediation'])}"
+        )
+        # So a wrong merge by the challenger does not hide a separate problem.
+        if merged := finding.get("merged"):
+            lines = [f"- {markdown(f['title'])} ({location(repo, sha, f)})" for f in merged]
+            parts[-1] += "\n\nMerged with:\n\n" + "\n".join(lines)
+    if removed:
+        parts.append(f"<details><summary>Dismissed by the challenger ({len(removed)})</summary>")
+        for finding in removed:
+            parts.append(f"- **{markdown(finding['title'])}**: {markdown(finding['reason'])}")
+        parts.append("</details>")
+    text, cut = "", "\n\nThe rest was cut off to fit in a comment."
+    for part in parts:
+        if len(text) + len(part) > MAX_COMMENT:
+            # Closes the fold if the cut fell inside it. GitHub ignores it otherwise.
+            return text + "\n\n</details>" + cut
+        text += ("\n\n" if text else "") + part
+    return text
 
 
 def review(token, repo, pull):
+    """Review one pull request and return whether every agent finished."""
     number = pull["number"]
+    url = f"{GITHUB}/repos/{repo}/pulls/{number}"
+    diff = call("GET", url, token, accept="application/vnd.github.diff")
+    notes = []
+    if len(diff) > MAX_DIFF:
+        diff = diff[:MAX_DIFF] + "\n[The diff is longer than this and was cut off here.]"
+        notes.append("The diff was too long, so only the start of it was reviewed.")
+    change = f"Pull request {repo}#{number}: {pull['title']}\n\n{pull['body'] or ''}\n\n{diff}"
     # A pull request from a branch in the repository comes from someone who can already push to it.
     head = pull["head"]["repo"]
     inside = head is not None and head["full_name"] == repo
     if inside:
-        agent, profile, tools = "pr-review", "public-repos", "Read,Grep,Glob"
         # Never the pull request's own branch, whose files could carry settings for Claude.
-        workspace = f"https://github.com/{repo}#{pull['base']['repo']['default_branch']}"
+        branch = pull["base"]["repo"]["default_branch"]
+        place = ("public-repos", "Read,Grep,Glob", f"https://github.com/{repo}#{branch}")
     else:
-        agent, profile, tools, workspace = "outside-pr-review", "no-github", "", None
-    url = f"{GITHUB}/repos/{repo}/pulls/{number}"
-    diff = call("GET", url, token, accept="application/vnd.github.diff")
-    if len(diff) > MAX_DIFF:
-        diff = diff[:MAX_DIFF] + "\n[The diff is longer than this and was cut off here.]"
-    print(f"{repo}#{number}: {agent}", flush=True)
-    session, answer = ask(
-        agent,
-        profile,
-        tools,
-        workspace,
-        f"Pull request {repo}#{number}: {pull['title']}\n\n{pull['body'] or ''}\n\n{diff}",
-    )
-    if any(secret in answer for secret in (MACHINE_SECRET, token)) or LOOKS_SECRET.search(answer):
-        raise ReviewError(f"session {session} answered with what looks like a secret")
-    answer = NOTE + plain(answer[:MAX_COMMENT])
-    call("POST", f"{GITHUB}/repos/{repo}/issues/{number}/comments", token, {"body": answer})
-    # A session holds one of the few sandbox slots until it is deleted. Failed ones are kept.
-    call("DELETE", f"{OMNIGENT}/v1/sessions/{session}", omnigent_token())
+        place = ("no-github", "", None)
+    agents = REVIEWERS if inside else ("outside-pr-review",)
+    print(f"{repo}#{number}: {', '.join(agents)}", flush=True)
+
+    def run(agent):
+        try:
+            session, answer = ask(agent, *place, f"{FINDINGS_FORMAT}\n{change}")
+            found = read_findings(answer, agent.removesuffix("-review"))
+            release(session)
+        except SecretError:
+            raise
+        except Exception as error:  # The other reviewers' findings are still worth posting.
+            print(f"{agent} failed: {error!r}", file=sys.stderr, flush=True)
+            return None
+        return found
+
+    with ThreadPoolExecutor() as pool:
+        results = list(pool.map(run, agents))
+    if all(found is None for found in results):
+        raise ReviewError("no reviewer finished")
+    complete = None not in results
+    for agent, found in zip(agents, results):
+        if found is None:
+            notes.append(f"The {agent.removesuffix('-review')} reviewer did not finish. {RETRY}")
+        elif len(found) > MAX_FINDINGS:
+            name = agent.removesuffix("-review")
+            total = len(found)
+            worst = f"Only the {MAX_FINDINGS} worst are used."
+            notes.append(f"The {name} reviewer found {total} problems. {worst}")
+    kept, removed = [finding for found in results for finding in (found or [])[:MAX_FINDINGS]], []
+
+    # Outside text never reaches an agent that has tools, so those findings go unchallenged.
+    if kept and inside:
+        numbered = json.dumps([{"number": n, **f} for n, f in enumerate(kept, 1)], indent=1)
+        try:
+            prompt = f"{VERDICT_FORMAT}\nFindings:\n{numbered}\n\n{change}"
+            session, answer = ask("challenge-review", *place, prompt)
+            kept, removed = judge(kept, answer)
+            release(session)
+        except SecretError:
+            raise
+        except Exception as error:
+            print(f"challenge-review failed: {error!r}", file=sys.stderr, flush=True)
+            notes.append(f"The challenger did not finish, so these findings are unchecked. {RETRY}")
+            complete = False
+
+    text = comment(repo, pull["head"]["sha"], kept, removed, notes, complete)
+    if holds_secret(text):
+        raise SecretError("the comment held what looks like a secret")
+    call("POST", f"{GITHUB}/repos/{repo}/issues/{number}/comments", token, {"body": text})
+    return complete
 
 
 def main():
-    """Review what is labelled and return whether any review failed."""
+    """Review what is labelled and return whether any review failed or is incomplete."""
     failed = False
     for repo, pull in list(labelled(github_token())):
         issue = f"{GITHUB}/repos/{repo}/issues/{pull['number']}"
@@ -167,11 +378,12 @@ def main():
         # Removed first, so a review that fails is not started again every few minutes.
         call("DELETE", f"{issue}/labels/{LABEL}", token)
         try:
-            review(token, repo, pull)
+            if not review(token, repo, pull):
+                failed = True  # So a missing agent shows as a failed job, not only in comments.
         except Exception as error:  # One bad review must not stop the others.
             failed = True
             print(f"{repo}#{pull['number']} failed: {error!r}", file=sys.stderr, flush=True)
-            text = f"The automated review did not finish. Add the `{LABEL}` label again to retry."
+            text = f"The automated review did not finish. {RETRY}"
             call("POST", f"{issue}/comments", token, {"body": text})
     return failed
 
