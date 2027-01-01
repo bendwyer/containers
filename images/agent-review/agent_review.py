@@ -28,6 +28,8 @@ REVIEWERS = ("correctness-review", "security-review", "intent-review")
 CHALLENGER, OUTSIDE = "challenge-review", "outside-pr-review"
 KEEP_FAILED_S = 24 * 60 * 60  # Long enough to read a failed session.
 SEVERITIES = ("critical", "high", "medium", "low")
+# How Git shows a file it has no text for. Lines of a file start with a space, plus or minus.
+BINARY = re.compile(r"^(Binary files .* differ|GIT binary patch)\r?$", re.MULTILINE)
 BLOCKING = SEVERITIES[:2]  # Anything milder is reported but passes the check.
 # Removes every tool that runs commands, ignores settings files and keeps reads in the checkout.
 RESTRICTED = ["--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk"]
@@ -324,31 +326,40 @@ def comment(repo, sha, kept, removed, notes, complete=True):
     return text
 
 
-def set_check(token, repo, sha, conclusion, title, link):
-    """Show the result as a check on the commit and return whether that worked."""
+def start_check(token, repo, sha):
+    """Show on the commit that a review is running, which also replaces an earlier pass."""
+    body = {"name": LABEL, "head_sha": sha, "status": "in_progress"}
+    return json.loads(call("POST", f"{GITHUB}/repos/{repo}/check-runs", token, body))["id"]
+
+
+def finish_check(token, repo, check, conclusion, title, link):
+    """Show the result on the check and return whether that worked. Until then it is not a pass."""
     output = {"title": title, "summary": f"[Read the review]({link})"}
-    body = {"name": LABEL, "head_sha": sha, "details_url": link, "output": output}
+    body = {"status": "completed", "conclusion": conclusion, "details_url": link, "output": output}
     try:
-        url = f"{GITHUB}/repos/{repo}/check-runs"
-        call("POST", url, token, body | {"status": "completed", "conclusion": conclusion})
-    except Exception as error:  # The comment is already posted.
-        print(f"{repo} {sha}: the check was not set: {error!r}", file=sys.stderr, flush=True)
+        call("PATCH", f"{GITHUB}/repos/{repo}/check-runs/{check}", token, body)
+    except Exception as error:  # The comment may already be posted.
+        print(f"{repo} check {check} was not finished: {error!r}", file=sys.stderr, flush=True)
         return False
     return True
 
 
-def review(token, repo, pull):
+def review(token, repo, pull, check):
     """Review one pull request and return whether every agent finished."""
     number = pull["number"]
     url = f"{GITHUB}/repos/{repo}/pulls/{number}"
-    # Read again, so the check goes on the commit that is reviewed if there was a push meanwhile.
-    pull = json.loads(call("GET", url, token))
     diff = call("GET", url, token, accept="application/vnd.github.diff")
-    notes = []
+    now = json.loads(call("GET", url, token))
+    if (now["head"]["sha"], now["base"]["ref"]) != (pull["head"]["sha"], pull["base"]["ref"]):
+        raise ReviewError("the pull request changed while its diff was read")
+    notes, gap = [], None
+    if BINARY.search(diff):
+        gap = "Binary files were not reviewed."
+        notes.append("The change has binary files, which were not reviewed.")
     if len(diff) > MAX_DIFF:
         diff = diff[:MAX_DIFF] + "\n[The diff is longer than this and was cut off here.]"
+        gap = "Only part of the change was reviewed."
         notes.append("The diff was too long, so only the start of it was reviewed.")
-    whole = not notes
     change = f"Pull request {repo}#{number}: {pull['title']}\n\n{pull['body'] or ''}\n\n{diff}"
     # A pull request from a branch in the repository comes from someone who can already push to it.
     head = pull["head"]["repo"]
@@ -387,6 +398,8 @@ def review(token, repo, pull):
             total = len(found)
             worst = f"Only the {MAX_FINDINGS} worst are used."
             notes.append(f"The {name} reviewer found {total} problems. {worst}")
+            if found[MAX_FINDINGS]["severity"] in BLOCKING:  # They are sorted, worst first.
+                gap = "Some critical or high problems were left out."
     kept, removed = [finding for found in results for finding in (found or [])[:MAX_FINDINGS]], []
 
     # Outside text never reaches an agent that has tools, so those findings go unchallenged.
@@ -414,36 +427,45 @@ def review(token, repo, pull):
         result = "failure", f"{count_of(kept)} Critical or high: {serious}."
     elif not complete:
         result = "action_required", "The review is incomplete."
-    elif not whole:
-        result = "action_required", "Only part of the change was reviewed."
+    elif gap:
+        result = "action_required", gap
     elif not inside:
         result = "action_required", f"{count_of(kept)} A person must check outside changes."
     else:
         result = "success", count_of(kept) + (" None is critical or high." if kept else "")
     link = json.loads(posted)["html_url"]
-    return set_check(token, repo, pull["head"]["sha"], *result, link) and complete
+    return finish_check(token, repo, check, *result, link) and complete
 
 
 def main():
     """Review what is labelled and return whether any review failed or is incomplete."""
     failed = not clean_up()
     for repo, pull in list(labelled(github_token())):
-        issue = f"{GITHUB}/repos/{repo}/issues/{pull['number']}"
+        number = pull["number"]
+        issue = f"{GITHUB}/repos/{repo}/issues/{number}"
         # Tokens last an hour, so each review gets its own.
         token = github_token()
         # Removed first, so a review that fails is not started again every few minutes.
         call("DELETE", f"{issue}/labels/{LABEL}", token)
+        check = None
         try:
-            if not review(token, repo, pull):
+            # Read again, because there may have been a push since the list was made.
+            pull = json.loads(call("GET", f"{GITHUB}/repos/{repo}/pulls/{number}", token))
+            check = start_check(token, repo, pull["head"]["sha"])
+            if not review(token, repo, pull, check):
                 failed = True  # So a missing agent shows as a failed job, not only in comments.
         except Exception as error:  # One bad review must not stop the others.
             failed = True
-            print(f"{repo}#{pull['number']} failed: {error!r}", file=sys.stderr, flush=True)
-            text = f"The automated review did not finish. {RETRY}"
-            posted = json.loads(call("POST", f"{issue}/comments", token, {"body": text}))
-            # Replaces a pass from an earlier review of the same commit.
-            title = "The review did not finish."
-            set_check(token, repo, pull["head"]["sha"], "action_required", title, posted["html_url"])
+            print(f"{repo}#{number} failed: {error!r}", file=sys.stderr, flush=True)
+            link = f"https://github.com/{repo}/pull/{number}"
+            try:
+                text = f"The automated review did not finish. {RETRY}"
+                link = json.loads(call("POST", f"{issue}/comments", token, {"body": text}))["html_url"]
+            except Exception as error:  # The check still has to be finished.
+                print(f"{repo}#{number}: no comment: {error!r}", file=sys.stderr, flush=True)
+            if check is not None:
+                title = "The review did not finish."
+                finish_check(token, repo, check, "action_required", title, link)
     return failed
 
 

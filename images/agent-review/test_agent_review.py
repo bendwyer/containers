@@ -26,6 +26,7 @@ ALLOWED = [
     ("DELETE", REPO + r"/issues/\d+/labels/agent-review"),
     ("POST", REPO + r"/issues/\d+/comments"),
     ("POST", REPO + r"/check-runs"),
+    ("PATCH", REPO + r"/check-runs/\d+"),
     ("POST", r"/om/oauth/token"),
     ("GET", r"/om/v1/agents"),
     ("POST", r"/om/v1/sessions"),
@@ -36,7 +37,8 @@ ALLOWED = [
     ("DELETE", r"/om/v1/sessions/s\d+"),
 ]
 GITHUB_TOKEN, OMNIGENT_TOKEN, MACHINE_SECRET = "github-token", "omnigent-token", "machine-secret"
-COMMENT_URL = "https://github.com/me/app/pull/1#issuecomment-1"
+PULL_URL = "https://github.com/me/app/pull/1"
+COMMENT_URL = PULL_URL + "#issuecomment-1"
 INSIDE = ("correctness-review", "security-review", "intent-review")
 AGENTS = (*INSIDE, "challenge-review", "outside-pr-review")
 
@@ -78,13 +80,16 @@ class Fake(BaseHTTPRequestHandler):
         elif re.search(r"/pulls/\d+$", path):
             if self.headers["Accept"] == "application/vnd.github.diff":
                 answer = world.diff
+                world.pushed |= world.pushed_late
             else:
                 number = int(path.rsplit("/", 1)[1])
                 answer = next(p for p in world.pulls if p["number"] == number) | world.pushed
         elif path.endswith("/comments"):
             answer = {"html_url": COMMENT_URL}
-        elif path.endswith("/check-runs"):
-            status = 500 if world.checks_down else 201
+            status = 500 if world.comments_down else 201
+        elif "/check-runs" in path:
+            answer = {"id": 7}
+            status = 500 if world.checks_down == self.command else 200
         elif "/sessions?" in path:
             answer = {"data": world.old}
         elif path == "/om/v1/agents":
@@ -106,7 +111,7 @@ class Fake(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    do_GET = do_POST = do_PUT = do_DELETE = handle_any
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_any
 
 
 def pull(number=1, repo="me/app", head="me/app", labels=("agent-review",), title="A change"):
@@ -117,7 +122,7 @@ def pull(number=1, repo="me/app", head="me/app", labels=("agent-review",), title
         "body": None,
         "labels": [{"name": name} for name in labels],
         "head": {"repo": head and {"full_name": head}, "ref": "evil-branch", "sha": "abc123"},
-        "base": {"repo": {"default_branch": "main"}},
+        "base": {"repo": {"default_branch": "main"}, "ref": "main"},
     }
 
 
@@ -163,7 +168,8 @@ class AgentReview(unittest.TestCase):
         self.pulls, self.diff = [pull()], "+ a line"
         self.lock, self.sessions = threading.Lock(), []
         self.answers, self.broken = {}, ()
-        self.old, self.pushed, self.checks_down = [], {}, False
+        self.old, self.pushed, self.pushed_late = [], {}, {}
+        self.checks_down, self.comments_down = None, False
 
     def agent(self, path):
         return self.sessions[int(re.search(r"/s(\d+)", path).group(1)) - 1]
@@ -187,10 +193,10 @@ class AgentReview(unittest.TestCase):
         return body["body"]
 
     def check(self):
-        (body,) = self.sent("POST", "/check-runs")
-        self.assertEqual(body["name"], "agent-review")
-        self.assertEqual(body["details_url"], COMMENT_URL)
-        return body["head_sha"], body["conclusion"]
+        (start,), (end,) = self.sent("POST", "/check-runs"), self.sent("PATCH", "/check-runs/7")
+        self.assertEqual((start["name"], start["status"]), ("agent-review", "in_progress"))
+        self.assertEqual(end["details_url"], PULL_URL if self.comments_down else COMMENT_URL)
+        return start["head_sha"], end["conclusion"]
 
     def render(self, **changes):
         found = self.job.read_findings(json.dumps([finding(**changes)]), "security")
@@ -473,6 +479,8 @@ class AgentReview(unittest.TestCase):
     def test_only_a_complete_review_without_serious_problems_passes_the_check(self):
         stranger = [pull(head="stranger/app")]
         dismissed = {"removed": [{"from": [1], "reason": "Handled."}]}
+        all_dismissed = {"removed": [{"from": list(range(1, 31)), "reason": "Handled."}]}
+        mild = [finding(severity="low")]
         for name, changes, expected in (
             ("clean", {}, "success"),
             ("critical", {"answers": {"security-review": [finding(severity="critical")]}}, "failure"),
@@ -503,6 +511,18 @@ class AgentReview(unittest.TestCase):
             ("one reviewer failed", {"broken": ("intent-review",)}, "action_required"),
             ("all failed", {"broken": AGENTS}, "action_required"),
             ("cut short", {"diff": "x" * 400_000}, "action_required"),
+            ("binary", {"diff": "+ a\nBinary files /dev/null and b/tool differ\n"}, "action_required"),
+            ("about binaries", {"diff": "+Binary files a and b differ\n"}, "success"),
+            (
+                "31 serious, 30 dismissed",
+                {"answers": {"security-review": [finding()] * 31, "challenge-review": all_dismissed}},
+                "action_required",
+            ),
+            (
+                "31 mild, 30 dismissed",
+                {"answers": {"security-review": mild * 31, "challenge-review": all_dismissed}},
+                "success",
+            ),
             ("outside", {"pulls": stranger}, "action_required"),
             (
                 "outside problem",
@@ -523,12 +543,43 @@ class AgentReview(unittest.TestCase):
         self.run_job()
         self.assertEqual(self.check(), ("def456", "failure"))
         self.assertIn("/blob/def456/", self.comment())
+        # Also when the review fails.
+        self.requests, self.sessions, self.broken = [], [], AGENTS
+        self.run_job()
+        self.assertEqual(self.check(), ("def456", "action_required"))
 
-    def test_a_check_that_cannot_be_set_fails_the_job_but_keeps_the_comment(self):
-        self.checks_down = True
+    def test_a_change_while_the_diff_is_read_stops_the_review(self):
+        for late in (
+            {"head": {"repo": {"full_name": "me/app"}, "ref": "b", "sha": "def456"}},
+            {"base": {"repo": {"default_branch": "main"}, "ref": "other"}},
+        ):
+            with self.subTest(late):
+                self.setUp()
+                self.pushed_late = late
+                self.assertTrue(self.run_job())
+                self.assertEqual(self.sessions, [])
+                self.assertEqual(self.check(), ("abc123", "action_required"))
+
+    def test_a_check_that_cannot_be_finished_fails_the_job_but_keeps_the_comment(self):
+        self.checks_down = "PATCH"
         self.assertTrue(self.run_job())
         self.assertIn("**No problems found.**", self.comment())
-        self.assertIn("the check was not set", self.log.getvalue())
+        self.assertIn("was not finished", self.log.getvalue())
+
+    def test_no_review_without_a_check(self):
+        self.checks_down = "POST"
+        self.assertTrue(self.run_job())
+        self.assertEqual(self.sessions, [])
+        self.assertIn("did not finish", self.comment())
+
+    def test_a_refused_comment_never_leaves_a_pass_or_stops_the_next_review(self):
+        self.comments_down = True
+        self.assertTrue(self.run_job())
+        self.assertEqual(self.check(), ("abc123", "action_required"))
+        self.setUp()
+        self.comments_down, self.pulls = True, [pull(1), pull(2)]
+        self.assertTrue(self.run_job())
+        self.assertEqual(len(self.sessions), 2 * len(INSIDE))
 
     def test_only_this_jobs_day_old_sessions_are_cleaned_up(self):
         now = self.job.time.time()
@@ -553,11 +604,13 @@ class AgentReview(unittest.TestCase):
             with self.subTest(text):
                 self.assertNotRegex(self.job.markdown(text), r"^\s|  ")
 
-    def test_label_goes_before_the_review_starts(self):
+    def test_the_label_goes_and_the_check_appears_before_the_review_starts(self):
         self.run_job()
         calls = [(method, path) for method, path, _ in self.requests]
         label = calls.index(("DELETE", "/gh/repos/me/app/issues/1/labels/agent-review"))
-        self.assertLess(label, calls.index(("POST", "/om/v1/sessions")))
+        check = calls.index(("POST", "/gh/repos/me/app/check-runs"))
+        self.assertLess(label, check)
+        self.assertLess(check, calls.index(("POST", "/om/v1/sessions")))
 
 
 if __name__ == "__main__":

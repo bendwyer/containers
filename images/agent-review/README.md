@@ -9,9 +9,11 @@ It also sets an `agent-review` check on the commit:
 
 - **Passes** when every reviewer finished, read the whole change and found nothing critical or high. Milder problems are counted in the check's title.
 - **Fails** when a problem is critical or high.
-- **Needs a person** when the review is incomplete, or the pull request comes from a fork. GitHub does not count this as a pass.
+- **Needs a person** when the review is incomplete, the change has binary files, or the pull request comes from a fork. GitHub does not count this as a pass.
 
-A new push needs a new review. If the check is made required, every pull request needs one.
+The check belongs to a commit, so a new push needs a new review. Changing the base branch does not: the old result stays, although the diff is different. Ask for a new review then.
+
+If the check is made required, every pull request needs a review. Select this GitHub App as the expected source, or anything that can write checks could pass it.
 
 Sessions are deleted once they answer. Failed ones are kept for a day so they can be read.
 
