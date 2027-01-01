@@ -25,6 +25,8 @@ ALLOWED = [
     ("GET", REPO + r"/pulls/\d+"),
     ("DELETE", REPO + r"/issues/\d+/labels/agent-review"),
     ("POST", REPO + r"/issues/\d+/comments"),
+    ("POST", REPO + r"/pulls/\d+/reviews"),
+    ("POST", r"/gh/graphql"),  # Only the two requests in GRAPHQL.
     ("POST", REPO + r"/check-runs"),
     ("PATCH", REPO + r"/check-runs/\d+"),
     ("POST", r"/om/oauth/token"),
@@ -36,11 +38,48 @@ ALLOWED = [
     ("GET", r"/om/v1/sessions/s\d+/items\?order=desc&limit=20"),
     ("DELETE", r"/om/v1/sessions/s\d+"),
 ]
+GRAPHQL = (  # Exact apart from spacing.
+    "query($owner: String!, $name: String!, $number: Int!) {"
+    " repository(owner: $owner, name: $name) { pullRequest(number: $number) {"
+    " comments(last: 100) { nodes { id body isMinimized viewerDidAuthor } }"
+    " reviews(last: 100) { nodes { id body isMinimized viewerDidAuthor } } } } }",
+    "mutation($id: ID!) {"
+    " minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { clientMutationId } }",
+)
 GITHUB_TOKEN, OMNIGENT_TOKEN, MACHINE_SECRET = "github-token", "omnigent-token", "machine-secret"
 PULL_URL = "https://github.com/me/app/pull/1"
 COMMENT_URL = PULL_URL + "#issuecomment-1"
 INSIDE = ("correctness-review", "security-review", "intent-review")
 AGENTS = (*INSIDE, "challenge-review", "outside-pr-review")
+
+
+DIFF = """\
+diff --git a/src/app.py b/src/app.py
+--- a/src/app.py
++++ b/src/app.py
+@@ -5,4 +5,4 @@ def main():
+ same
+--- a/looks/like/a/header
+-gone
++++ b/looks/like/a/header
++new
+ same
+@@ -41 +40 @@
+-old
++new
+\\ No newline at end of file
+diff --git a/gone.txt b/gone.txt
+--- a/gone.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-one
+-two
+diff --git a/with space.txt b/with space.txt
+--- /dev/null
++++ b/with space.txt\t
+@@ -0,0 +1 @@
++one
+"""
 
 
 def finding(**changes):
@@ -84,9 +123,18 @@ class Fake(BaseHTTPRequestHandler):
             else:
                 number = int(path.rsplit("/", 1)[1])
                 answer = next(p for p in world.pulls if p["number"] == number) | world.pushed
-        elif path.endswith("/comments"):
-            answer = {"html_url": COMMENT_URL}
-            status = 500 if world.comments_down else 201
+        elif path.endswith(("/comments", "/reviews")):
+            answer = {"html_url": COMMENT_URL, "node_id": "newest"}
+            refused = world.lines_refused and path.endswith("/reviews")
+            status = 500 if world.comments_down else 422 if refused else 201
+        elif path == "/gh/graphql":
+            query = json.loads(body)["query"]
+            if " ".join(query.split()) not in GRAPHQL:
+                world.problems.append(f"not allowed: {query}")
+            nodes = {kind: {"nodes": world.results.get(kind, [])} for kind in ("comments", "reviews")}
+            answer = {"data": {"repository": {"pullRequest": nodes}}}
+            if world.graphql_down and "minimizeComment" in query:
+                answer = {"data": {"minimizeComment": None}, "errors": [{"type": "FORBIDDEN"}]}
         elif "/check-runs" in path:
             answer = {"id": 7}
             status = 500 if world.checks_down == self.command else 200
@@ -169,7 +217,8 @@ class AgentReview(unittest.TestCase):
         self.lock, self.sessions = threading.Lock(), []
         self.answers, self.broken = {}, ()
         self.old, self.pushed, self.pushed_late = [], {}, {}
-        self.checks_down, self.comments_down = None, False
+        self.checks_down, self.comments_down, self.lines_refused = None, False, False
+        self.results, self.graphql_down = {}, False
 
     def agent(self, path):
         return self.sessions[int(re.search(r"/s(\d+)", path).group(1)) - 1]
@@ -189,8 +238,12 @@ class AgentReview(unittest.TestCase):
         return [json.loads(b or "null") for m, p, b in self.requests if m == method and p.endswith(ending)]
 
     def comment(self):
-        (body,) = self.sent("POST", "/comments")
+        (body,) = self.sent("POST", "/reviews") + self.sent("POST", "/comments")
         return body["body"]
+
+    def collapsed(self):
+        sent = self.sent("POST", "/graphql")
+        return [body["variables"]["id"] for body in sent if "minimizeComment" in body["query"]]
 
     def check(self):
         (start,), (end,) = self.sent("POST", "/check-runs"), self.sent("PATCH", "/check-runs/7")
@@ -200,7 +253,7 @@ class AgentReview(unittest.TestCase):
 
     def render(self, **changes):
         found = self.job.read_findings(json.dumps([finding(**changes)]), "security")
-        return self.job.comment("me/app", "abc123", found, [], [])
+        return self.job.summary("me/app", "abc123", found, [], [])
 
     def prompts(self):
         return {
@@ -252,7 +305,7 @@ class AgentReview(unittest.TestCase):
         self.pulls = [pull(labels=()), pull(labels=("agent-review-later",)), pull(repo="me/secret")]
         self.assertFalse(self.run_job())
         self.assertEqual(self.sent("POST", "/v1/sessions"), [])
-        self.assertEqual(self.sent("POST", "/comments"), [])
+        self.assertEqual(self.sent("POST", "/comments") + self.sent("POST", "/reviews"), [])
 
     def test_github_token_can_only_work_with_pull_requests_and_checks(self):
         self.run_job()
@@ -340,6 +393,97 @@ class AgentReview(unittest.TestCase):
         self.assertIn(f"[`src/app.py:7`]({url}#L7) (security)", text)
         self.assertIn(f"[`src/app.py`]({url}) (security)", text)
         self.assertIn("**Fix:** Mend it\\.", text)
+
+    def test_findings_on_changed_lines_get_their_own_conversation(self):
+        self.diff = DIFF
+        self.answers["security-review"] = [
+            finding(title="Changed", severity="low"),
+            finding(title="Worse", line=6),
+            finding(title="Elsewhere", line=70),
+            finding(title="Whole file", line=None),
+            finding(title="Other file", file="src/other.py"),
+        ]
+        self.run_job()
+        (review,) = self.sent("POST", "/reviews")
+        self.assertEqual(self.sent("POST", "/comments"), [])
+        self.assertEqual((review["event"], review["commit_id"]), ("COMMENT", "abc123"))
+        places = [(c["path"], c["line"], c["side"]) for c in review["comments"]]
+        self.assertEqual(places, [("src/app.py", 6, "RIGHT"), ("src/app.py", 7, "RIGHT")])
+        self.assertTrue(review["comments"][0]["body"].startswith("**High: Worse** (security)\n\nIt breaks"))
+        url = "https://github.com/me/app/blob/abc123/src/app.py"
+        self.assertIn(
+            "**5 problems found.**\n\nOn the changed lines below:\n\n"
+            f"- High: Worse ([`src/app.py:6`]({url}#L6))\n- Low: Changed ([`src/app.py:7`]({url}#L7))\n\n",
+            review["body"],
+        )
+        for title in ("Changed", "Worse", "Elsewhere", "Whole file", "Other file"):
+            self.assertEqual(review["body"].count(f": {title}"), 1, title)
+        self.assertEqual(review["body"].count("It breaks"), 3)
+
+    def test_only_lines_the_diff_shows_count_as_changed(self):
+        lines = self.job.lines_in(DIFF)
+        self.assertEqual({n for path, n in lines if path == "src/app.py"}, {5, 6, 7, 8, 40})
+        self.assertEqual({n for path, n in lines if path == "with space.txt"}, {1})
+        # A deleted file has no new lines, and text that looks like a header is not one.
+        self.assertEqual({path for path, _ in lines}, {"src/app.py", "with space.txt"})
+
+    def test_a_refused_line_puts_everything_in_one_comment(self):
+        self.diff, self.lines_refused = DIFF, True
+        self.answers["security-review"] = [finding(title="Changed"), finding(title="Elsewhere", line=70)]
+        self.assertFalse(self.run_job())
+        (body,) = self.sent("POST", "/comments")
+        self.assertIn("#### High: Changed", body["body"])
+        self.assertIn("#### High: Elsewhere", body["body"])
+        self.assertNotIn("lines below", body["body"])
+        self.assertEqual(self.check(), ("abc123", "failure"))
+
+    def test_a_secret_on_a_line_is_held_back_too(self):
+        with self.assertRaises(self.job.SecretError):
+            self.job.post("t", "me/app", 1, "abc", ("ok", [{"body": "ghs_" + "a" * 36}]), "ok")
+        self.assertEqual(self.requests, [])
+
+    def test_only_this_jobs_older_results_are_collapsed(self):
+        def result(name, body=self.job.NOTE + " x", mine=True, hidden=False):
+            return {"id": name, "body": body, "viewerDidAuthor": mine, "isMinimized": hidden}
+
+        self.results = {
+            "comments": [
+                result("old"),
+                result("unfinished", self.job.UNFINISHED),
+                result("copied", mine=False),
+                result("other", "Nightly report"),
+                result("hidden", hidden=True),
+            ],
+            "reviews": [result("old review"), result("newest"), result("reply", "")],
+        }
+        self.assertFalse(self.run_job())
+        self.assertEqual(self.collapsed(), ["old", "unfinished", "old review"])
+        # Binary files are never reviewed, so they do not make a review less complete than the last.
+        self.requests, self.sessions, self.diff = [], [], "Binary files a/x and b/x differ"
+        self.run_job()
+        self.assertEqual(self.collapsed(), ["old", "unfinished", "old review"])
+        # A review that saw only part of the change, or lost serious problems, replaces nothing.
+        self.requests, self.sessions, self.diff = [], [], "x" * 400_000
+        self.run_job()
+        self.assertEqual(self.collapsed(), [])
+        self.requests, self.sessions, self.diff = [], [], "+ a line"
+        self.answers["security-review"] = [finding()] * 31
+        self.run_job()
+        self.assertEqual(self.collapsed(), [])
+        self.answers = {}
+        # Neither does one that did not finish.
+        for broken in (("intent-review",), AGENTS):
+            self.requests, self.sessions, self.broken = [], [], broken
+            self.run_job()
+            self.assertEqual(self.collapsed(), [])
+
+    def test_failing_to_collapse_does_not_matter(self):
+        self.graphql_down = True
+        old = {"id": "old", "body": self.job.NOTE, "viewerDidAuthor": True, "isMinimized": False}
+        self.results = {"comments": [old]}
+        self.assertFalse(self.run_job())
+        self.assertEqual(self.check(), ("abc123", "success"))
+        self.assertIn("not collapsed: ReviewError", self.log.getvalue())
 
     def test_nothing_found_needs_no_challenger(self):
         self.assertFalse(self.run_job())

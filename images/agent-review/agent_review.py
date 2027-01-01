@@ -11,6 +11,7 @@ import re
 import sys
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,7 @@ MAX_DIFF = 300_000
 MAX_COMMENT = 60_000  # GitHub's limit is 65,536
 MAX_FINDINGS = 30  # from each reviewer
 NOTE = "_Automated review by AI agents. Check it before relying on it._"
+UNFINISHED = "The automated review did not finish."
 RETRY = f"Add the `{LABEL}` label again to retry."
 REVIEWERS = ("correctness-review", "security-review", "intent-review")
 CHALLENGER, OUTSIDE = "challenge-review", "outside-pr-review"
@@ -30,6 +32,7 @@ KEEP_FAILED_S = 24 * 60 * 60  # Long enough to read a failed session.
 SEVERITIES = ("critical", "high", "medium", "low")
 # How Git shows a file it has no text for. Lines of a file start with a space, plus or minus.
 BINARY = re.compile(r"^(Binary files .* differ|GIT binary patch)\r?$", re.MULTILINE)
+HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 BLOCKING = SEVERITIES[:2]  # Anything milder is reported but passes the check.
 # Removes every tool that runs commands, ignores settings files and keeps reads in the checkout.
 RESTRICTED = ["--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk"]
@@ -49,6 +52,21 @@ VERDICT_FORMAT = """\
 Reply with one JSON object and nothing else. Use each finding's number exactly once:
 {"kept": [{"from": [<numbers>], "severity": "critical|high|medium|low"}],
  "removed": [{"from": [<numbers>], "reason": "<the evidence, with code in backticks>"}]}
+"""
+RESULTS = """\
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(last: 100) { nodes { id body isMinimized viewerDidAuthor } }
+      reviews(last: 100) { nodes { id body isMinimized viewerDidAuthor } }
+    }
+  }
+}
+"""
+COLLAPSE = """\
+mutation($id: ID!) {
+  minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { clientMutationId }
+}
 """
 # Text GitHub would turn into a link or a mention, or read as maths. Shown as code instead.
 ACTIVE = re.compile(r"@|#\d|://|www\.|\$|\bGH-\d|\b[0-9a-f]{7,40}\b", re.IGNORECASE)
@@ -300,39 +318,112 @@ def count_of(kept):
     return f"{len(kept)} problem{'' if len(kept) == 1 else 's'} found." if kept else "No problems found."
 
 
-def comment(repo, sha, kept, removed, notes, complete=True):
-    kept = sorted(kept, key=rank)
+def heading(finding):
+    was = f" (was {finding['was']})" if "was" in finding else ""
+    return f"{finding['severity'].capitalize()}{was}: {markdown(finding['title'])}"
+
+
+def listed(repo, sha, findings):
+    return "\n".join(f"- {heading(f)} ({location(repo, sha, f)})" for f in findings)
+
+
+def describe(repo, sha, finding, on_line=False):
+    title = heading(finding)
+    if on_line:
+        text = f"**{title}** ({finding['reviewer']})"
+    else:
+        text = f"#### {title}\n\n{location(repo, sha, finding)} ({finding['reviewer']})"
+    text += f"\n\n{markdown(finding['description'])}\n\n**Fix:** {markdown(finding['remediation'])}"
+    # So a wrong merge by the challenger does not hide a separate problem.
+    if merged := finding.get("merged"):
+        text += f"\n\nMerged with:\n\n{listed(repo, sha, merged)}"
+    return text
+
+
+def fit(parts):
+    text = ""
+    for part in parts:
+        if len(text) + len(part) > MAX_COMMENT:
+            # Closes the fold if the cut fell inside it. GitHub ignores it otherwise.
+            return text + "\n\n</details>\n\nThe rest was cut off to fit in a comment."
+        text += ("\n\n" if text else "") + part
+    return text
+
+
+def summary(repo, sha, kept, removed, notes, complete=True, on_lines=()):
     count = count_of(kept)
     if not complete:
         count = f"Incomplete review. {count}"
     parts = [NOTE, f"**{count}**", *notes]
-    for finding in kept:
-        was = f" (was {finding['was']})" if "was" in finding else ""
-        parts.append(
-            f"#### {finding['severity'].capitalize()}{was}: {markdown(finding['title'])}\n\n"
-            f"{location(repo, sha, finding)} ({finding['reviewer']})\n\n"
-            f"{markdown(finding['description'])}\n\n**Fix:** {markdown(finding['remediation'])}"
-        )
-        # So a wrong merge by the challenger does not hide a separate problem.
-        if merged := finding.get("merged"):
-            lines = [
-                f"- {f['severity'].capitalize()}: {markdown(f['title'])} ({location(repo, sha, f)})"
-                for f in merged
-            ]
-            parts[-1] += "\n\nMerged with:\n\n" + "\n".join(lines)
+    if on_lines:
+        # Named here too, because the author of a pull request can fold its conversations away.
+        parts.append(f"On the changed lines below:\n\n{listed(repo, sha, on_lines)}")
+    parts += [describe(repo, sha, f) for f in sorted(kept, key=rank) if f not in on_lines]
     if removed:
         parts.append(f"<details><summary>Dismissed by the challenger ({len(removed)})</summary>")
         for finding in removed:
-            title = f"{finding['severity'].capitalize()}: {markdown(finding['title'])}"
-            parts.append(f"- **{title}**: {markdown(finding['reason'])}")
+            parts.append(f"- **{heading(finding)}**: {markdown(finding['reason'])}")
         parts.append("</details>")
-    text, cut = "", "\n\nThe rest was cut off to fit in a comment."
-    for part in parts:
-        if len(text) + len(part) > MAX_COMMENT:
-            # Closes the fold if the cut fell inside it. GitHub ignores it otherwise.
-            return text + "\n\n</details>" + cut
-        text += ("\n\n" if text else "") + part
-    return text
+    return fit(parts)
+
+
+def lines_in(diff):
+    """Return each (file, line) of the new version that the diff shows. GitHub refuses others."""
+    shown, path, line, old, new = set(), None, 0, 0, 0
+    for row in diff.split("\n"):
+        if old > 0 or new > 0:  # Inside a hunk, where a line may look like a header.
+            kind = row[:1]
+            if kind != "\\":
+                old -= kind != "+"
+                new -= kind != "-"
+                if kind != "-":
+                    shown.add((path, line))
+                    line += 1
+        elif row.startswith("+++ "):
+            path = row.removeprefix("+++ b/").rstrip("\t\r")
+        elif hunk := HUNK.match(row):
+            old, line, new = (int(n or 1) for n in hunk.groups())
+    return shown
+
+
+def post(token, repo, number, sha, texts, whole_text):
+    """Post a review with a conversation on each line, or one comment if GitHub refuses a line."""
+    text, comments = texts
+    if holds_secret("\n".join([text, whole_text, *(c["body"] for c in comments)])):
+        raise SecretError("the review held what looks like a secret")
+    body = {"commit_id": sha, "event": "COMMENT", "body": text, "comments": comments}
+    try:
+        answer = call("POST", f"{GITHUB}/repos/{repo}/pulls/{number}/reviews", token, body)
+    except urllib.error.HTTPError as error:
+        if error.code != 422:
+            raise
+        print(f"{repo}#{number}: no line comments: {error!r}", file=sys.stderr, flush=True)
+        url = f"{GITHUB}/repos/{repo}/issues/{number}/comments"
+        answer = call("POST", url, token, {"body": whole_text})
+    return json.loads(answer)
+
+
+def graphql(token, query, **variables):
+    body = {"query": query, "variables": variables}
+    answer = json.loads(call("POST", f"{GITHUB}/graphql", token, body))
+    if answer.get("errors"):
+        raise ReviewError(f"GitHub refused: {answer['errors']}")
+    return answer["data"]
+
+
+def collapse_older(token, repo, number, newest):
+    """Fold this job's earlier results. Conversations stay open until a person resolves them."""
+    owner, name = repo.split("/")
+    try:
+        found = graphql(token, RESULTS, owner=owner, name=name, number=number)
+        pull = found["repository"]["pullRequest"]
+        for result in pull["comments"]["nodes"] + pull["reviews"]["nodes"]:
+            # Anyone could copy the opening words, and the App may post other things.
+            ours = result["viewerDidAuthor"] and result["body"].startswith((NOTE, UNFINISHED))
+            if ours and not result["isMinimized"] and result["id"] != newest:
+                graphql(token, COLLAPSE, id=result["id"])
+    except Exception as error:  # Only looks are affected.
+        print(f"{repo}#{number}: older results not collapsed: {error!r}", file=sys.stderr, flush=True)
 
 
 def start_check(token, repo, sha):
@@ -361,13 +452,14 @@ def review(token, repo, pull, check):
     now = json.loads(call("GET", url, token))
     if (now["head"]["sha"], now["base"]["ref"]) != (pull["head"]["sha"], pull["base"]["ref"]):
         raise ReviewError("the pull request changed while its diff was read")
-    notes, gap = [], None
+    shown = lines_in(diff)
+    notes, gap, partial = [], None, False
     if BINARY.search(diff):
         gap = "Binary files were not reviewed."
         notes.append("The change has binary files, which were not reviewed.")
     if len(diff) > MAX_DIFF:
         diff = diff[:MAX_DIFF] + "\n[The diff is longer than this and was cut off here.]"
-        gap = "Only part of the change was reviewed."
+        gap, partial = "Only part of the change was reviewed.", True
         notes.append("The diff was too long, so only the start of it was reviewed.")
     change = f"Pull request {repo}#{number}: {pull['title']}\n\n{pull['body'] or ''}\n\n{diff}"
     # A pull request from a branch in the repository comes from someone who can already push to it.
@@ -408,7 +500,7 @@ def review(token, repo, pull, check):
             worst = f"Only the {MAX_FINDINGS} worst are used."
             notes.append(f"The {name} reviewer found {total} problems. {worst}")
             if found[MAX_FINDINGS]["severity"] in BLOCKING:  # They are sorted, worst first.
-                gap = "Some critical or high problems were left out."
+                gap, partial = "Some critical or high problems were left out.", True
     kept, removed = [finding for found in results for finding in (found or [])[:MAX_FINDINGS]], []
 
     # Outside text never reaches an agent that has tools, so those findings go unchallenged.
@@ -426,10 +518,14 @@ def review(token, repo, pull, check):
             notes.append(f"The challenger did not finish, so these findings are unchecked. {RETRY}")
             complete = False
 
-    text = comment(repo, pull["head"]["sha"], kept, removed, notes, complete)
-    if holds_secret(text):
-        raise SecretError("the comment held what looks like a secret")
-    posted = call("POST", f"{GITHUB}/repos/{repo}/issues/{number}/comments", token, {"body": text})
+    sha = pull["head"]["sha"]
+    on_lines = [f for f in sorted(kept, key=rank) if (f["file"], f["line"]) in shown]
+    comments = [
+        {"path": f["file"], "line": f["line"], "side": "RIGHT", "body": fit([describe(repo, sha, f, True)])}
+        for f in on_lines
+    ]
+    texts = summary(repo, sha, kept, removed, notes, complete, on_lines), comments
+    posted = post(token, repo, number, sha, texts, summary(repo, sha, kept, removed, notes, complete))
     # GitHub lets "neutral" through a required check, so whatever needs a person is "action_required".
     serious = sum(finding["severity"] in BLOCKING for finding in kept)
     if serious:
@@ -442,8 +538,10 @@ def review(token, repo, pull, check):
         result = "action_required", f"{count_of(kept)} A person must check outside changes."
     else:
         result = "success", count_of(kept) + (" None is critical or high." if kept else "")
-    link = json.loads(posted)["html_url"]
-    return finish_check(token, repo, check, *result, link) and complete
+    checked = finish_check(token, repo, check, *result, posted["html_url"])
+    if complete and not partial:  # Otherwise it does not replace an earlier one.
+        collapse_older(token, repo, number, posted["node_id"])
+    return checked and complete
 
 
 def main():
@@ -468,7 +566,7 @@ def main():
             print(f"{repo}#{number} failed: {error!r}", file=sys.stderr, flush=True)
             link = f"https://github.com/{repo}/pull/{number}"
             try:
-                text = f"The automated review did not finish. {RETRY}"
+                text = f"{UNFINISHED} {RETRY}"
                 link = json.loads(call("POST", f"{issue}/comments", token, {"body": text}))["html_url"]
             except Exception as error:  # The check still has to be finished.
                 print(f"{repo}#{number}: no comment: {error!r}", file=sys.stderr, flush=True)
